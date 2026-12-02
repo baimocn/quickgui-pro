@@ -1,0 +1,18 @@
+final supportedLocales = [
+  'zh_CN',
+  'zh',
+  'cs_CZ',
+  'de',
+  'en',
+  'es',
+  'fr',
+  'hu',
+  'it',
+  'nl',
+  'no',
+  'pt_PT',
+  'ru',
+  'ja',
+  'sv',
+  'pt_BR',
+];

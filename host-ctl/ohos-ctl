@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ohos-ctl — Host-side CLI for controlling OpenHarmony 7.0 (Oniro Emulator) via HDC.
+
+HDC="${HOME}/.local/bin/hdc"
+TARGET="${OHOS_HDC_TARGET:-127.0.0.1:55555}"
+
+ensure_conn() {
+  if ! "${HDC}" list targets 2>/dev/null | grep -qF "${TARGET}"; then
+    "${HDC}" start >/dev/null 2>&1 || true
+    "${HDC}" tconn "${TARGET}" >/dev/null 2>&1
+    sleep 0.2
+  fi
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  status)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "uname -a; id; param get const.ohos.fullname; param get const.product.model"
+    ;;
+  shell)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "$*"
+    ;;
+  screenshot)
+    out="${1:-${HOME}/vm/shots/ohos-latest.jpeg}"
+    mkdir -p "$(dirname "${out}")"
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "snapshot_display -f /data/local/tmp/_ohos_shot.jpeg" >/dev/null
+    "${HDC}" -t "${TARGET}" file recv /data/local/tmp/_ohos_shot.jpeg "${out}" >/dev/null
+    echo "${out}"
+    ;;
+  dump)
+    out="${1:-${HOME}/vm/shots/ohos-layout.json}"
+    mkdir -p "$(dirname "${out}")"
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "uitest dumpLayout -p /data/local/tmp/_ohos_layout.json" >/dev/null
+    "${HDC}" -t "${TARGET}" file recv /data/local/tmp/_ohos_layout.json "${out}" >/dev/null
+    echo "${out}"
+    ;;
+  wakeup)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "power-shell wakeup"
+    ;;
+  click)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "uitest uiInput click $1 $2"
+    ;;
+  swipe)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "uitest uiInput swipe $1 $2 $3 $4 ${5:-500}"
+    ;;
+  type)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "uitest uiInput inputText $1 $2 \"$3\""
+    ;;
+  key)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "uitest uiInput keyEvent $1"
+    ;;
+  push)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" file send "$1" "$2"
+    ;;
+  pull)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" file recv "$1" "$2"
+    ;;
+  install)
+    ensure_conn
+    "${HDC}" -t "${TARGET}" install "$1"
+    ;;
+  *)
+    cat <<EOF
+Usage: ohos-ctl <command> [args...]
+  status                         Show OS version, uid/root, kernel
+  shell <cmd>                    Run shell command as root in OpenHarmony
+  screenshot [out.jpeg]          Capture display via snapshot_display
+  dump [out.json]                Dump ArkUI accessibility layout tree
+  wakeup                         Wake up screen
+  click <x> <y>                  Tap screen coordinate
+  swipe <x1> <y1> <x2> <y2> [ms] Swipe gesture
+  key <KeyName>                  Send keyEvent (e.g. Home, Back, Power)
+  push <local> <remote>          Send file into OpenHarmony
+  pull <remote> <local>          Receive file from OpenHarmony
+  install <app.hap>              Install HAP package
+EOF
+    ;;
+esac

@@ -1,0 +1,23 @@
+display_name: Quickgui
+appId: com.github.quickemu-project.quickgui
+generic_name: An elegant virtual machine manager for the desktop
+icon: assets/images/logo_pink.png
+
+keywords:
+  - QEMU
+  - quickemu
+  - quickget
+  - Virtual Machine
+  - Hypervisor
+  - macOS
+  - Windows
+
+categories:
+  - System
+  - Development
+
+startup_notify: true
+
+# You can also specify [metainfo](https://freedesktop.org/software/appstream/docs/chap-Quickstart.html) file
+# which contains metadata of the app.
+# metainfo: linux/packaging/myappid.appdata.xml

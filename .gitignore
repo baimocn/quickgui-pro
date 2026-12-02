@@ -1,0 +1,16 @@
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+*.pid
+*.log
+*.tar.gz
+*.qcow2
+*.img
+*.iso
+*.png~
+quickgui/build/
+quickgui/.dart_tool/
+quickgui/linux/flutter/ephemeral/
+quickgui/macos/Flutter/ephemeral/

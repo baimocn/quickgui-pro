@@ -1,0 +1,200 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: \n"
+"POT-Creation-Date: 2021-09-29 09:59+0200\n"
+"PO-Revision-Date: 2021-09-29 10:00+0200\n"
+"Last-Translator: \n"
+"Language-Team: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-Generator: Poedit 3.0\n"
+"X-Poedit-Basepath: .\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+"Language: en\n"
+
+msgid "Quickgui : a Flutter frontend for Quickget and Quickemu"
+msgstr ""
+
+msgid "Main menu"
+msgstr ""
+
+msgid "Use dark mode"
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "Click to use SPICE display"
+msgstr ""
+
+msgid "Create new machines"
+msgstr ""
+
+msgid "Dismiss"
+msgstr ""
+
+msgid "Done !"
+msgstr ""
+
+msgid "Download"
+msgstr ""
+
+msgid "Download finished."
+msgstr ""
+
+msgid "Downloader"
+msgstr ""
+
+msgid "Downloading (no progress available)..."
+msgstr ""
+
+msgid "Downloading... {0}%"
+msgstr ""
+
+msgid "Downloading {0}"
+msgstr ""
+
+msgid "Download cancelled"
+msgstr ""
+
+msgid "Download complete"
+msgstr ""
+
+msgid "Download of {0} has completed."
+msgstr ""
+
+msgid "Download of {0} has been cancelled."
+msgstr ""
+
+msgid "Manage existing machines"
+msgstr ""
+
+msgid "Manager"
+msgstr ""
+
+msgid "{0} Mbs downloaded"
+msgstr ""
+
+msgid "Now run {0} to start the VM"
+msgstr ""
+
+msgid "OK"
+msgstr ""
+
+msgid "Operating system"
+msgstr ""
+
+msgid "Search operating system"
+msgstr ""
+
+msgid "Search option"
+msgstr ""
+
+msgid "Select operating system"
+msgstr ""
+
+msgid "Select option"
+msgstr ""
+
+msgid "Select version for {0}"
+msgstr ""
+
+msgid "Select..."
+msgstr ""
+
+msgid "SPICE port"
+msgstr ""
+
+msgid "SSH port"
+msgstr ""
+
+msgid "Stop The Virtual Machine?"
+msgstr ""
+
+msgid "Target folder : {0}"
+msgstr ""
+
+msgid "Use SPICE display"
+msgstr ""
+
+msgid "Using SPICE display"
+msgstr ""
+
+msgid "Version"
+msgstr ""
+
+msgid "Waiting for download to start"
+msgstr ""
+
+msgid "You are about to terminate the virtual machine {0}"
+msgstr ""
+
+msgid "Language"
+msgstr ""
+
+msgid "Directory where the machines are stored"
+msgstr ""
+
+msgid "Search version"
+msgstr ""
+
+msgid "quickemu was not found in your PATH"
+msgstr ""
+
+msgid "Please install it and try again."
+msgstr ""
+
+# The complete sentence is "See github.com/quickemu-project/quickemu for more information"
+msgid "See"
+msgstr ""
+
+# The complete sentence is "See github.com/quickemu-project/quickemu for more information"
+msgid "for more information"
+msgstr ""
+
+msgid "Delete {0}"
+msgstr ""
+
+msgid "You are about to delete {0}. This cannot be undone. Would you like to delete the disk image but keep the configuration, or delete the whole VM?"
+msgstr ""
+
+msgid "Delete disk image"
+msgstr ""
+
+msgid "Delete whole VM"
+msgstr ""
+
+msgid "Connect display with SPICE"
+msgstr ""
+
+msgid "SPICE client not found"
+msgstr ""
+
+msgid "Connect with SSH"
+msgstr ""
+
+msgid "SSH server not detected on guest"
+msgstr ""
+
+msgid "Launch SSH connection to {0}"
+msgstr ""
+
+msgid "SSH username"
+msgstr ""
+
+# Connect to the VM via SSH
+msgid "Connect"
+msgstr ""
+
+msgid "Error"
+msgstr ""
+
+msgid "Could not write to the working directory. Please check the permissions."
+msgstr ""
+
+msgid "Loading available downloads"
+msgstr ""
+
+msgid "Powered by"
+msgstr ""

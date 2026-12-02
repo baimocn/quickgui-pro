@@ -1,0 +1,190 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: quickgui\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Quickgui : a Flutter frontend for Quickget and Quickemu"
+msgstr "Quickgui 虚拟机中心（融合多后端引擎）"
+
+msgid "Main menu"
+msgstr "虚拟机控制中心"
+
+msgid "Use dark mode"
+msgstr "深色模式"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Click to use SPICE display"
+msgstr "点击使用 SPICE 显示"
+
+msgid "Create new machines"
+msgstr "新建 / 下载系统"
+
+msgid "Dismiss"
+msgstr "关闭"
+
+msgid "Done !"
+msgstr "完成！"
+
+msgid "Download"
+msgstr "下载"
+
+msgid "Download finished."
+msgstr "下载完成。"
+
+msgid "Downloader"
+msgstr "系统下载器"
+
+msgid "Downloading (no progress available)..."
+msgstr "正在下载（暂无进度信息）..."
+
+msgid "Downloading... {0}%"
+msgstr "正在下载... {0}%"
+
+msgid "Downloading {0}"
+msgstr "正在下载 {0}"
+
+msgid "Download cancelled"
+msgstr "下载已取消"
+
+msgid "Download complete"
+msgstr "下载完成"
+
+msgid "Download of {0} has completed."
+msgstr "{0} 下载已完成。"
+
+msgid "Download of {0} has been cancelled."
+msgstr "{0} 的下载已取消。"
+
+msgid "Manage existing machines"
+msgstr "管理现有虚拟机"
+
+msgid "Manager"
+msgstr "虚拟机管理器"
+
+msgid "{0} Mbs downloaded"
+msgstr "已下载 {0} MB"
+
+msgid "Now run {0} to start the VM"
+msgstr "现在可运行 {0} 启动虚拟机"
+
+msgid "OK"
+msgstr "确定"
+
+msgid "Operating system"
+msgstr "操作系统"
+
+msgid "Search operating system"
+msgstr "搜索操作系统"
+
+msgid "Search option"
+msgstr "搜索选项"
+
+msgid "Select operating system"
+msgstr "选择操作系统"
+
+msgid "Select option"
+msgstr "选择版本/选项"
+
+msgid "Select version for {0}"
+msgstr "为 {0} 选择版本"
+
+msgid "Select..."
+msgstr "请选择..."
+
+msgid "SPICE port"
+msgstr "SPICE 端口"
+
+msgid "SSH port"
+msgstr "SSH 端口"
+
+msgid "Stop The Virtual Machine?"
+msgstr "停止虚拟机？"
+
+msgid "Target folder : {0}"
+msgstr "目标目录：{0}"
+
+msgid "Use SPICE display"
+msgstr "使用 SPICE 显示"
+
+msgid "Using SPICE display"
+msgstr "使用 SPICE 显示"
+
+msgid "Version"
+msgstr "版本"
+
+msgid "Waiting for download to start"
+msgstr "正在等待下载开始"
+
+msgid "You are about to terminate the virtual machine {0}"
+msgstr "确定要停止虚拟机 {0} 吗？"
+
+msgid "Language"
+msgstr "界面语言"
+
+msgid "Directory where the machines are stored"
+msgstr "虚拟机存放目录"
+
+msgid "Search version"
+msgstr "搜索版本"
+
+msgid "quickemu was not found in your PATH"
+msgstr "在 PATH 中未找到 quickemu"
+
+msgid "Please install it and try again."
+msgstr "请先安装后再试。"
+
+msgid "See"
+msgstr "查看"
+
+msgid "for more information"
+msgstr "了解更多信息"
+
+msgid "Delete {0}"
+msgstr "删除 {0}"
+
+msgid "You are about to delete {0}. This cannot be undone. Would you like to delete the disk image but keep the configuration, or delete the whole VM?"
+msgstr "即将删除 {0}，此操作不可恢复。请选择仅删除磁盘镜像（保留配置），或删除整台虚拟机。"
+
+msgid "Delete disk image"
+msgstr "仅删除磁盘镜像"
+
+msgid "Delete whole VM"
+msgstr "删除整台虚拟机"
+
+msgid "Connect display with SPICE"
+msgstr "打开显示画面"
+
+msgid "SPICE client not found"
+msgstr "未找到 SPICE 客户端"
+
+msgid "Connect with SSH"
+msgstr "打开终端 / SSH"
+
+msgid "SSH server not detected on guest"
+msgstr "未检测到远程终端端口"
+
+msgid "Launch SSH connection to {0}"
+msgstr "连接 {0} 终端"
+
+msgid "SSH username"
+msgstr "SSH 用户名"
+
+msgid "Connect"
+msgstr "连接"
+
+msgid "Loading available downloads"
+msgstr "正在加载可下载系统列表"
+
+msgid "Powered by"
+msgstr "驱动引擎："
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Could not write to the working directory. Please check the permissions."
+msgstr "无法写入工作目录，请检查目录权限。"

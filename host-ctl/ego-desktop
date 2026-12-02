@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""
+ego-desktop — Linux CLI bridge for driving ANY Windows desktop app inside the 'ego-win' KVM VM
+via vercel-labs/agent-desktop (Windows UI Automation accessibility tree).
+
+Zero interference with running guest tasks; reuses the existing Session-1 ego-agentd bridge.
+Also provides `ego-desktop ps <powershell_script>` for general guest shell commands.
+"""
+import base64
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONF_DIR = os.path.expanduser(os.environ.get("EGO_VM_CONF_DIR", "~/.config/ego-vm"))
+ENV_FILE = os.path.join(CONF_DIR, "env")
+TOKEN_FILE = os.path.join(CONF_DIR, "token")
+HOST_FILE = os.path.join(CONF_DIR, "host")
+
+
+def load_env_config() -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    if os.path.exists(ENV_FILE):
+        with open(ENV_FILE, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    return cfg
+
+
+CFG = load_env_config()
+VM_NAME = os.environ.get("EGO_VM_NAME", CFG.get("EGO_VM_NAME", "ego-win"))
+LIBVIRT_URI = os.environ.get("EGO_LIBVIRT_URI", CFG.get("EGO_LIBVIRT_URI", "qemu:///system"))
+DEFAULT_IP = os.environ.get("EGO_VM_IP", CFG.get("EGO_VM_IP", "192.168.122.156"))
+PORT = int(os.environ.get("EGO_BRIDGE_PORT", CFG.get("EGO_BRIDGE_PORT", "19527")))
+
+
+def get_token() -> str:
+    if os.environ.get("EGO_BRIDGE_TOKEN"):
+        return os.environ["EGO_BRIDGE_TOKEN"].strip()
+    with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def discover_ip() -> str:
+    if os.environ.get("EGO_VM_IP"):
+        return os.environ["EGO_VM_IP"]
+    if CFG.get("EGO_VM_IP"):
+        return CFG["EGO_VM_IP"]
+    if os.path.exists(HOST_FILE):
+        ip = open(HOST_FILE, "r", encoding="utf-8").read().strip()
+        if ip:
+            return ip
+    return DEFAULT_IP
+
+
+def run_ps(script: str, timeout_ms: int = 60000) -> int:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    ip = discover_ip()
+    token = get_token()
+    payload = json.dumps({"script": script, "timeoutMs": timeout_ms}).encode("utf-8")
+    headers = {"X-Ego-Token": token, "Content-Type": "application/json"}
+    req = urllib.request.Request(f"http://{ip}:{PORT}/ps", data=payload, headers=headers, method="POST")
+    try:
+        with opener.open(req, timeout=timeout_ms / 1000.0 + 10) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        sys.stderr.write(f"[ego-desktop bridge error] {e}\n")
+        return 1
+
+    out = base64.b64decode(res.get("stdoutB64", "")).replace(b"\r\n", b"\n")
+    err = base64.b64decode(res.get("stderrB64", "")).replace(b"\r\n", b"\n")
+    if out:
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+    if err:
+        sys.stderr.buffer.write(err)
+        sys.stderr.buffer.flush()
+    return int(res.get("exitCode", 0))
+
+
+def ps_single_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    timeout_ms = int(os.environ.get("EGO_DESKTOP_TIMEOUT_MS", "60000"))
+
+    # Bonus subcommand: run arbitrary PowerShell inside interactive Session 1
+    if args[:1] == ["ps"]:
+        if len(args) >= 2:
+            script = " ".join(args[1:])
+        else:
+            script = sys.stdin.read()
+        full_script = (
+            "$ProgressPreference = 'SilentlyContinue'; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8;\n" + script
+        )
+        return run_ps(full_script, timeout_ms=timeout_ms)
+
+    # Forward all arguments cleanly to native Windows agent-desktop.exe
+    quoted_args = ", ".join(ps_single_quote(a) for a in args)
+    ps_script = f"""
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$exe = "$env:USERPROFILE\\.local\\bin\\agent-desktop.exe"
+if (-not (Test-Path $exe)) {{
+    $exe = "Z:\\tools\\agent-desktop\\bin\\agent-desktop-win32-x64.exe"
+}}
+$argList = @({quoted_args})
+& $exe @argList
+exit $LASTEXITCODE
+"""
+    return run_ps(ps_script, timeout_ms=timeout_ms)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

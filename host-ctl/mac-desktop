@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# mac-desktop — Host-side CLI wrapper for controlling macOS VM via agent-desktop over SSH (port 2326).
+
+SSH_HOST="${MAC_SSH_HOST:-$(whoami)@192.168.122.157}"
+SSH_PORT="${MAC_SSH_PORT:-22}"
+SSH_KEY="${MAC_SSH_KEY:-${HOME}/.ssh/id_ed25519}"
+REMOTE_USER="${MAC_REMOTE_USER:-$(whoami)}"
+REMOTE_BIN="/Users/${REMOTE_USER}/.local/bin/agent-desktop"
+REMOTE_HELPER="/Users/${REMOTE_USER}/.local/bin/agent-desktop-macos-helper"
+
+exec ssh -i "${SSH_KEY}" -p "${SSH_PORT}" -o BatchMode=yes -o ConnectTimeout=5 "${SSH_HOST}" \
+  "AGENT_DESKTOP_MACOS_HELPER_PATH=${REMOTE_HELPER} ${REMOTE_BIN}" "$@"

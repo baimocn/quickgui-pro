@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""
+mac-vm-ctl — Hardware-level out-of-band CLI for controlling the QEMU/reims-vgpu macOS VM.
+
+Works even in BIOS, OpenCore, and macOS Recovery (before SSH/OS is installed)!
+Uses QEMU QMP (`qmp.sock`) for hardware USB tablet absolute positioning, clicks, and keystrokes,
+and X11 `import` + `xdotool` (against the Reims vGPU XWayland window) for crisp window capture.
+
+Subcommands:
+  mac-vm-ctl status
+  mac-vm-ctl screenshot [output.png]
+  mac-vm-ctl move <x> <y>             # pixel coords in the captured screenshot (auto-scaled to 0..32767)
+  mac-vm-ctl click <x> <y> [--right] [--double]
+  mac-vm-ctl key <qcode_combo>        # e.g. ret, esc, tab, spc, ctrl-c, meta_l-q
+  mac-vm-ctl type <ascii_text>
+"""
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+VM_DIR = os.path.expanduser(os.environ.get("REIMS_MAC_DIR", "~/.local/share/reims-ctl/vms/mac"))
+QMP_SOCK = os.path.join(VM_DIR, "qmp.sock")
+DEFAULT_SHOT = os.path.expanduser("~/vm/shots/mac-latest.png")
+
+
+class QMP:
+    def __init__(self, sock_path: str):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(10)
+        self.s.connect(sock_path)
+        self.f = self.s.makefile("rw", encoding="utf-8")
+        # Read greeting
+        self._read_response()
+        self.cmd("qmp_capabilities")
+
+    def _read_response(self) -> dict:
+        while True:
+            line = self.f.readline()
+            if not line:
+                raise RuntimeError("QMP connection closed unexpectedly")
+            msg = json.loads(line)
+            # Ignore async events while waiting for command return
+            if "event" in msg:
+                continue
+            return msg
+
+    def cmd(self, execute: str, arguments: dict | None = None) -> dict:
+        payload: dict = {"execute": execute}
+        if arguments is not None:
+            payload["arguments"] = arguments
+        self.f.write(json.dumps(payload) + "\n")
+        self.f.flush()
+        resp = self._read_response()
+        if "error" in resp:
+            raise RuntimeError(f"QMP error on {execute}: {resp['error']}")
+        return resp.get("return", {})
+
+    def close(self):
+        try:
+            self.f.close()
+            self.s.close()
+        except Exception:
+            pass
+
+
+def find_reims_window() -> tuple[str, int, int] | None:
+    env = {**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")}
+    try:
+        out = subprocess.check_output(
+            ["xdotool", "search", "--name", "Reims vGPU"],
+            env=env,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except subprocess.CalledProcessError:
+        return None
+    wids = [w.strip() for w in out.splitlines() if w.strip()]
+    if not wids:
+        return None
+    wid = wids[-1]
+    geom = subprocess.check_output(
+        ["xdotool", "getwindowgeometry", "--shell", wid],
+        env=env,
+        text=True,
+    )
+    kv = {}
+    for line in geom.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    return wid, int(kv.get("WIDTH", "1920")), int(kv.get("HEIGHT", "1080"))
+
+
+def capture_window(out_path: str) -> dict:
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    win = find_reims_window()
+    if not win:
+        raise RuntimeError("Reims vGPU window not found on DISPLAY=:0. Is 'mac' running?")
+    wid, w, h = win
+    env = {**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")}
+    subprocess.run(["import", "-window", wid, out_path], env=env, check=True)
+    try:
+        from PIL import Image
+        im = Image.open(out_path)
+        w, h = im.size
+    except Exception:
+        pass
+    return {"ok": True, "window_id": wid, "width": w, "height": h, "path": out_path}
+
+
+def send_qcode_tap(qmp: QMP, codes: list[str], hold_sec: float = 0.04):
+    for c in codes:
+        qmp.cmd("input-send-event", {
+            "events": [{"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": c}}}]
+        })
+    time.sleep(hold_sec)
+    for c in reversed(codes):
+        qmp.cmd("input-send-event", {
+            "events": [{"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": c}}}]
+        })
+    time.sleep(0.04)
+
+
+def to_abs_axis(px: float, total: int) -> int:
+    if total <= 1:
+        return 0
+    val = int(round((px / float(total - 1)) * 32767.0))
+    return max(0, min(32767, val))
+
+
+def send_abs_move(qmp: QMP, x: float, y: float, w: int, h: int):
+    ax = to_abs_axis(x, w)
+    ay = to_abs_axis(y, h)
+    qmp.cmd("input-send-event", {
+        "events": [
+            {"type": "abs", "data": {"axis": "x", "value": ax}},
+            {"type": "abs", "data": {"axis": "y", "value": ay}},
+        ]
+    })
+
+
+def send_click(qmp: QMP, x: float, y: float, w: int, h: int, button: str = "left", count: int = 1):
+    send_abs_move(qmp, x, y, w, h)
+    time.sleep(0.08)
+    for i in range(count):
+        qmp.cmd("input-send-event", {
+            "events": [{"type": "btn", "data": {"down": True, "button": button}}]
+        })
+        time.sleep(0.06)
+        qmp.cmd("input-send-event", {
+            "events": [{"type": "btn", "data": {"down": False, "button": button}}]
+        })
+        if i + 1 < count:
+            time.sleep(0.08)
+
+
+CHAR_MAP = {
+    " ": ("spc", False),
+    "\n": ("ret", False),
+    "\t": ("tab", False),
+    "-": ("minus", False),
+    "_": ("minus", True),
+    "=": ("equal", False),
+    "+": ("equal", True),
+    "[": ("bracket_left", False),
+    "{": ("bracket_left", True),
+    "]": ("bracket_right", False),
+    "}": ("bracket_right", True),
+    "\\": ("backslash", False),
+    "|": ("backslash", True),
+    ";": ("semicolon", False),
+    ":": ("semicolon", True),
+    "'": ("apostrophe", False),
+    '"': ("apostrophe", True),
+    ",": ("comma", False),
+    "<": ("comma", True),
+    ".": ("dot", False),
+    ">": ("dot", True),
+    "/": ("slash", False),
+    "?": ("slash", True),
+    "`": ("grave_accent", False),
+    "~": ("grave_accent", True),
+    "!": ("1", True),
+    "@": ("2", True),
+    "#": ("3", True),
+    "$": ("4", True),
+    "%": ("5", True),
+    "^": ("6", True),
+    "&": ("7", True),
+    "*": ("8", True),
+    "(": ("9", True),
+    ")": ("0", True),
+}
+
+
+def char_to_qcodes(ch: str) -> list[str]:
+    if "a" <= ch <= "z":
+        return [ch]
+    if "A" <= ch <= "Z":
+        return ["shift", ch.lower()]
+    if "0" <= ch <= "9":
+        return [ch]
+    if ch in CHAR_MAP:
+        code, shift = CHAR_MAP[ch]
+        return ["shift", code] if shift else [code]
+    raise ValueError(f"Unsupported non-ASCII char for raw USB typing: {ch!r}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Out-of-band QMP + X11 CLI for macOS VM")
+    sub = ap.add_subparsers(dest="sub", required=True)
+
+    sub.add_parser("status")
+
+    p_shot = sub.add_parser("screenshot")
+    p_shot.add_argument("path", nargs="?", default=DEFAULT_SHOT)
+
+    p_move = sub.add_parser("move")
+    p_move.add_argument("x", type=float)
+    p_move.add_argument("y", type=float)
+
+    p_click = sub.add_parser("click")
+    p_click.add_argument("x", type=float)
+    p_click.add_argument("y", type=float)
+    p_click.add_argument("--right", action="store_true")
+    p_click.add_argument("--double", action="store_true")
+
+    p_key = sub.add_parser("key")
+    p_key.add_argument("combo", help="QCode combo separated by '-', e.g. ret, esc, meta_l-q")
+
+    p_type = sub.add_parser("type")
+    p_type.add_argument("text")
+
+    args = ap.parse_args()
+
+    if args.sub == "screenshot":
+        info = capture_window(args.path)
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+
+    if not os.path.exists(QMP_SOCK):
+        print(json.dumps({"ok": False, "error": f"QMP socket not found: {QMP_SOCK}"}))
+        return 1
+
+    qmp = QMP(QMP_SOCK)
+    try:
+        if args.sub == "status":
+            st = qmp.cmd("query-status")
+            win = find_reims_window()
+            mice = qmp.cmd("query-mice")
+            print(json.dumps({
+                "ok": True,
+                "qmp_status": st,
+                "window": {"id": win[0], "width": win[1], "height": win[2]} if win else None,
+                "mice": mice,
+            }, ensure_ascii=False))
+            return 0
+
+        if args.sub in ("move", "click"):
+            win = find_reims_window()
+            w, h = (win[1], win[2]) if win else (1920, 1080)
+            if args.sub == "move":
+                send_abs_move(qmp, args.x, args.y, w, h)
+                print(json.dumps({"ok": True, "action": "move", "x": args.x, "y": args.y, "space": [w, h]}))
+            else:
+                btn = "right" if args.right else "left"
+                cnt = 2 if args.double else 1
+                send_click(qmp, args.x, args.y, w, h, button=btn, count=cnt)
+                print(json.dumps({"ok": True, "action": "click", "x": args.x, "y": args.y, "button": btn, "count": cnt, "space": [w, h]}))
+            return 0
+
+        if args.sub == "key":
+            parts = [p.strip() for p in args.combo.split("-") if p.strip()]
+            send_qcode_tap(qmp, parts, hold_sec=0.06)
+            print(json.dumps({"ok": True, "action": "key", "keys": parts}))
+            return 0
+
+        if args.sub == "type":
+            for ch in args.text:
+                codes = char_to_qcodes(ch)
+                send_qcode_tap(qmp, codes, hold_sec=0.04)
+            print(json.dumps({"ok": True, "action": "type", "len": len(args.text)}))
+            return 0
+    finally:
+        qmp.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
