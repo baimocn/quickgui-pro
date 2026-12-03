@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# android-vm — 启动/停止 Android-x86 9.0 KVM 虚拟机（QEMU 自管，非 libvirt）
+# 参考 ego-win（libvirt）/ mac（reims-ctl）/ OpenHarmony（run.sh）的第四种本体。
+#
+# 关键设计：
+#   - 磁盘 ~/vm/android/android.qcow2（16G 稀疏，Android-x86 9.0-r2 已安装）
+#   - QEMU user-mode 网络，hostfwd 127.0.0.1:15555 → guest 5555（adb）
+#     * 不能用 5555：adb 会把 127.0.0.1:5555 当 emulator-5554 走特殊协议，一直 offline
+#   - Android-x86 的网卡叫 wifi_eth（不是 eth0），且默认 policy routing 把流量丢进空表
+#     → 启动后必须 `ip rule add pref 11000 from all lookup main` 才能通
+#   - adbd TCP 端口不是持久属性，每次重启后要 setprop + restart adbd
+#     → 因此 vm-start 会自动通过 QEMU monitor 注入 console 命令完成这三件事
+
+VM_DIR="${HOME}/vm/android"
+DISK="${VM_DIR}/android.qcow2"
+ISO="${VM_DIR}/android-x86_64-9.0-r2.iso"
+VNC_PORT="${ANDROID_VNC_PORT:-5906}"
+MON_SOCK="/tmp/android-mon.sock"
+LOG="${VM_DIR}/qemu.log"
+HOST_ADB_PORT="${ANDROID_ADB_PORT:-15555}"
+GUEST_ADB_PORT=5555
+
+qemu_pid() {
+  pgrep -f "^qemu-system-x86_64 .*android\.qcow2" 2>/dev/null | head -1 || true
+}
+
+mon() {
+  printf '%s\n' "$1" | timeout 3 socat - unix-connect:"${MON_SOCK}" >/dev/null 2>&1 || true
+}
+
+wait_mon() {
+  local n=0
+  until [ -S "${MON_SOCK}" ]; do
+    n=$((n+1)); [ $n -gt 60 ] && { echo "ERROR: monitor socket 未出现" >&2; exit 1; }
+    sleep 1
+  done
+}
+
+# 通过 QEMU 键盘在 Android console（Ctrl+Alt+F1）里执行一段命令
+sendkey() { mon "sendkey $1"; sleep 0.12; }
+
+console_type() {
+  local s="$1" i c
+  for (( i=0; i<${#s}; i++ )); do
+    c="${s:$i:1}"
+    case "$c" in
+      " ") sendkey spc ;;
+      ".") sendkey dot ;;
+      "-") sendkey minus ;;
+      "/") sendkey slash ;;
+      ":") sendkey shift-semicolon ;;
+      ";") sendkey semicolon ;;
+      "_") sendkey shift-minus ;;
+      "\$") sendkey shift-4 ;;
+      *)   sendkey "$c" ;;
+    esac
+  done
+  sendkey ret
+}
+
+console_cmd() { sendkey alt-f1; sleep 1.5; console_type "$1"; sleep 1; }
+
+vm_start() {
+  if [ -n "$(qemu_pid)" ]; then echo "android 已在运行 (pid $(qemu_pid))"; return 0; fi
+  [ -f "${DISK}" ] || { echo "ERROR: 磁盘不存在: ${DISK}" >&2; exit 1; }
+  rm -f "${MON_SOCK}"
+  adb disconnect "127.0.0.1:${HOST_ADB_PORT}" >/dev/null 2>&1 || true
+  setsid nohup qemu-system-x86_64 \
+    -enable-kvm -m 3072 -smp 2 -cpu host \
+    -drive file="${DISK}",if=virtio,format=qcow2 \
+    -boot c \
+    -display none -vnc "127.0.0.1:${VNC_PORT}" \
+    -monitor "unix:${MON_SOCK},server,nowait" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${HOST_ADB_PORT}-:${GUEST_ADB_PORT}" \
+    -device e1000,netdev=net0 \
+    -rtc base=localtime \
+    > "${LOG}" 2>&1 < /dev/null &
+  disown
+  echo "android: 启动中 (vnc 127.0.0.1:${VNC_PORT}, adb 127.0.0.1:${HOST_ADB_PORT})"
+  wait_mon
+  
+  # 系统冷启动到桌面约 30 秒；期间 adbd 尚未监听，先静默等待
+  echo "  等待 Android 启动..."
+  sleep 30
+  
+  # 关键配置：接口改名 → 策略路由 → netd 网络（Android 框架识别）→ adbd
+  echo "  配置网络与 adb..."
+  # 1) wifi_eth → eth0（EthernetTracker 只认 eth\d）
+  console_cmd "ip link set wifi_eth down; ip link set wifi_eth name eth0; ip link set eth0 up"
+  # 2) IP + 默认路由
+  console_cmd "ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up"
+  console_cmd "ip rule add pref 11000 from all lookup main"
+  console_cmd "ip route add default via 10.0.2.2 dev eth0"
+  # 3) netd 网络 + DNS（否则 Android 框架层无活动网络、域名解析失败）
+  console_cmd "ndc network create 100"
+  console_cmd "ndc network interface add 100 eth0"
+  console_cmd "ndc network route add 100 eth0 0.0.0.0/0 10.0.2.2"
+  console_cmd "ndc resolver setnetdns 100 '' 223.5.5.5 119.29.29.29"
+  console_cmd "ndc network default set 100"
+  # 4) adbd TCP
+  console_cmd "setprop service.adb.tcp.port ${GUEST_ADB_PORT}"
+  console_cmd "stop adbd"
+  console_cmd "start adbd"
+  sleep 3
+  
+  adb connect "127.0.0.1:${HOST_ADB_PORT}" >/dev/null 2>&1 || true
+  sleep 2
+  if adb devices 2>/dev/null | grep -q "${HOST_ADB_PORT}[[:space:]]*device"; then
+    echo "android: 就绪 (adb 127.0.0.1:${HOST_ADB_PORT})"
+  else
+    echo "android: 已启动，但 adb 尚未就绪。可用 android-ctl 重试或 android-vm console 排查" >&2
+  fi
+}
+
+vm_stop() {
+  local pid; pid="$(qemu_pid)"
+  if [ -z "${pid}" ]; then echo "android: 未运行"; return 0; fi
+  kill "${pid}" 2>/dev/null || true
+  sleep 2
+  kill -9 "${pid}" 2>/dev/null || true
+  echo "android: 已停止"
+}
+
+case "${1:-help}" in
+  start)    vm_start ;;
+  stop)     vm_stop ;;
+  restart)  vm_stop; sleep 2; vm_start ;;
+  status)
+    pid="$(qemu_pid)"
+    if [ -n "${pid}" ]; then
+      echo "android: running (pid ${pid}) vnc=127.0.0.1:${VNC_PORT} adb=127.0.0.1:${HOST_ADB_PORT}"
+      adb devices 2>/dev/null | grep -E "${HOST_ADB_PORT}|emulator" || true
+    else
+      echo "android: stopped"
+    fi
+    ;;
+  console)
+    # 应急入口：把任意命令注入 Android root console（调试用）
+    shift; console_cmd "$*" ;;
+  *)
+    cat <<EOF
+Usage: android-vm <start|stop|restart|status|console <cmd>>
+  start      启动 Android 虚拟机并自动完成网络/adb 配置
+  stop       停止虚拟机
+  restart    重启
+  status     查看运行状态与 adb 连接
+  console    向 Android root console 注入命令（应急调试）
+EOF
+    ;;
+esac

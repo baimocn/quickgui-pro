@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# android-ctl — 宿主机侧 Android 控制 CLI（对标 ohos-ctl / mac-vm-ctl）
+# 依赖：adb（android-tools）、python3 + uiautomator2（可选，用于 element 级操作）
+#
+# 用法见 help。默认设备 127.0.0.1:15555（见 android-vm 的端口设计）。
+
+TARGET="${ANDROID_ADB_TARGET:-127.0.0.1:15555}"
+UIA_PY="${ANDROID_UIA_PY:-${HOME}/opt/uia-env/bin/python}"
+SHOT_DIR="${HOME}/vm/shots"
+
+ensure_conn() {
+  if ! adb devices 2>/dev/null | grep -q "${TARGET}[[:space:]]*device"; then
+    adb connect "${TARGET}" >/dev/null 2>&1 || true
+    sleep 0.5
+    if ! adb devices 2>/dev/null | grep -q "${TARGET}[[:space:]]*device"; then
+      echo "ERROR: 无法连接 ${TARGET}（先跑 android-vm start）" >&2
+      exit 1
+    fi
+  fi
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  status)
+    ensure_conn
+    adb -s "${TARGET}" shell "getprop ro.build.version.release; getprop ro.build.version.sdk; wm size; wm density"
+    ;;
+  shell)
+    ensure_conn
+    adb -s "${TARGET}" shell "$*"
+    ;;
+  screenshot)
+    out="${1:-${SHOT_DIR}/android-latest.png}"
+    mkdir -p "$(dirname "${out}")"
+    ensure_conn
+    adb -s "${TARGET}" exec-out screencap -p > "${out}"
+    echo "${out}"
+    ;;
+  dump)
+    # UI 层级 XML（uiautomator dump）
+    out="${1:-${SHOT_DIR}/android-layout.xml}"
+    mkdir -p "$(dirname "${out}")"
+    ensure_conn
+    adb -s "${TARGET}" exec-out uiautomator dump /dev/tty 2>/dev/null | sed 's/UI hierchary dumped to: .*//' > "${out}" || \
+      { adb -s "${TARGET}" shell uiautomator dump /sdcard/_ui.xml >/dev/null; adb -s "${TARGET}" pull /sdcard/_ui.xml "${out}" >/dev/null; }
+    echo "${out}"
+    ;;
+  click)
+    ensure_conn; adb -s "${TARGET}" shell input tap "$1" "$2"
+    ;;
+  swipe)
+    ensure_conn; adb -s "${TARGET}" shell input swipe "$1" "$2" "$3" "$4" "${5:-300}"
+    ;;
+  type)
+    ensure_conn; adb -s "${TARGET}" shell input text "$1"
+    ;;
+  key)
+    ensure_conn; adb -s "${TARGET}" shell input keyevent "$1"
+    ;;
+  home)     ensure_conn; adb -s "${TARGET}" shell input keyevent KEYCODE_HOME ;;
+  back)     ensure_conn; adb -s "${TARGET}" shell input keyevent KEYCODE_BACK ;;
+  recent)   ensure_conn; adb -s "${TARGET}" shell input keyevent KEYCODE_APP_SWITCH ;;
+  wakeup)   ensure_conn; adb -s "${TARGET}" shell input keyevent KEYCODE_WAKEUP ;;
+  sleep)    ensure_conn; adb -s "${TARGET}" shell input keyevent KEYCODE_SLEEP ;;
+  install)
+    ensure_conn; adb -s "${TARGET}" install -r "$1"
+    ;;
+  push)
+    ensure_conn; adb -s "${TARGET}" push "$1" "$2"
+    ;;
+  pull)
+    ensure_conn; adb -s "${TARGET}" pull "$1" "$2"
+    ;;
+  screen)
+    # 图形界面窗口（scrcpy）：实时画面 + 鼠标键盘直接操控
+    ensure_conn
+    scrcpy --serial "${TARGET}" "${@}"
+    ;;
+  record)
+    # 录屏：record <out.mp4> [秒数]
+    out="${1:-${SHOT_DIR}/android-$(date +%Y%m%d_%H%M%S).mp4}"
+    secs="${2:-0}"
+    mkdir -p "$(dirname "${out}")"
+    ensure_conn
+    if [ "${secs}" -gt 0 ] 2>/dev/null; then
+      timeout "${secs}" scrcpy --serial "${TARGET}" --no-playback --record "${out}" >/dev/null 2>&1 || true
+    else
+      scrcpy --serial "${TARGET}" --no-playback --record "${out}"
+    fi
+    echo "${out}"
+    ;;
+  element)
+    # 元素级操作：element [find|click|text|exists] <selector>
+    # 例：element find 'text="Settings"'
+    #     element click 'text="Settings"'
+    #     element text 'com.android.settings:id/title'
+    ensure_conn
+    sub="${1:-find}"; sel="${2:-}"
+    "${UIA_PY}" - "$TARGET" "$sub" "$sel" <<'PY'
+import sys, json
+import uiautomator2 as u2
+
+target, sub, sel = sys.argv[1], sys.argv[2], sys.argv[3]
+d = u2.connect(target)
+
+def pick(sel):
+    if not sel:
+        return None
+    # 支持 text="..." / resourceId="..." / description="..." / xpath=...
+    if sel.startswith("xpath="):
+        return d.xpath(sel[6:])
+    if sel.startswith("text="):
+        return d(text=sel[5:].strip('"'))
+    if sel.startswith("resourceId="):
+        return d(resourceId=sel[11:].strip('"'))
+    if sel.startswith("description="):
+        return d(desc=sel[12:].strip('"'))
+    return d(text=sel)
+
+if sub == "find":
+    el = pick(sel)
+    try:
+        ok = bool(el and el.exists)
+    except Exception:
+        ok = False
+    if not ok:
+        print(json.dumps({"found": False}, ensure_ascii=False)); sys.exit(0)
+    info = el.info
+    print(json.dumps({"found": True, "text": info.get("text"), "resourceId": info.get("resourceId"),
+                      "class": info.get("className"), "bounds": info.get("bounds"),
+                      "clickable": info.get("clickable")}, ensure_ascii=False))
+elif sub == "click":
+    el = pick(sel)
+    try:
+        ok = bool(el and el.exists)
+    except Exception:
+        ok = False
+    if not ok:
+        print("not found", file=sys.stderr); sys.exit(1)
+    el.click()
+    print("clicked")
+elif sub == "text":
+    el = pick(sel)
+    try:
+        print(el.get_text() if el and el.exists else "")
+    except Exception:
+        print("")
+elif sub == "exists":
+    el = pick(sel)
+    try:
+        print("true" if el and el.exists else "false")
+    except Exception:
+        print("false")
+else:
+    print(f"unknown element subcommand: {sub}", file=sys.stderr); sys.exit(2)
+PY
+    ;;
+  *)
+    cat <<EOF
+Usage: android-ctl <command> [args...]
+  status                         系统版本/SDK/分辨率
+  shell <cmd>                    在 Android 内执行 shell（uid=shell）
+  screenshot [out.png]           截图（adb screencap）
+  dump [out.xml]                 UI 层级 XML
+  click <x> <y>                  点击坐标
+  swipe <x1> <y1> <x2> <y2> [ms] 滑动
+  type <text>                    输入文本
+  key <KEYCODE>                  发送按键（如 KEYCODE_ENTER）
+  home|back|recent|wakeup|sleep  常用按键
+  install <app.apk>              安装 APK
+  push <local> <remote>          推文件
+  pull <remote> <local>          拉文件
+  screen [scrcpy args...]        图形窗口实时操控（scrcpy，鼠标键盘直控）
+  record [out.mp4] [秒数]        录屏
+  element find|click|text|exists <selector>
+                                 元素级操作（uiautomator2）
+                                 选择器：text="..." / resourceId="..." /
+                                         description="..." / xpath=...
+EOF
+    ;;
+esac

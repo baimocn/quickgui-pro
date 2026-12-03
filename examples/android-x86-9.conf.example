@@ -1,0 +1,15 @@
+guest_os="android"
+backend="android"
+title="Android-x86 9.0 (Pie, x86_64)"
+cpu_cores="2"
+ram="3G"
+resolution="1024x768"
+graphics="VNC (127.0.0.1:5906)"
+# Android-x86 的 adb 走 hostfwd: 宿主 15555 → guest 5555
+# 不能用 5555：adb 会把 127.0.0.1:5555 当 emulator-5554 走特殊协议，一直 offline
+android_adb_port="15555"
+android_vnc_port="5906"
+agent_cli="$HOME/.local/bin/android-ctl"
+ctl_cli="$HOME/.local/bin/android-vm"
+# 磁盘与 ISO 位置（由 android-vm 读取）
+vm_dir="$HOME/vm/android"

@@ -22,3 +22,6 @@
 *.xml
 *.zs-old
 .direnv/
+
+# 本项目二次开发：允许跟踪多后端扩展库（上游默认忽略 *.sh）
+!quickemu-pro-lib.sh
