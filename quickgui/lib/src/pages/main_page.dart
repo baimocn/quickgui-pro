@@ -29,8 +29,6 @@ class _MainPageState extends State<MainPage> {
     return Scaffold(
       appBar: AppBar(
         title: Text(context.t('Main menu')),
-        backgroundColor: Theme.of(context).colorScheme.primary,
-        foregroundColor: Theme.of(context).colorScheme.onPrimary,
         actions: [
           IconButton(
             icon: const Icon(Icons.folder_open),
@@ -46,7 +44,7 @@ class _MainPageState extends State<MainPage> {
             padding: const EdgeInsets.only(right: 12),
             child: TextButton.icon(
               style: TextButton.styleFrom(
-                foregroundColor: Theme.of(context).colorScheme.onPrimary,
+                foregroundColor: Colors.white,
               ),
               icon: const Icon(Icons.add_circle_outline),
               label: Text(context.t('Create new machines')),

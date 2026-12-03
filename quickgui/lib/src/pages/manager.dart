@@ -418,54 +418,90 @@ class ManagerBodyState extends State<ManagerBody> with PreferencesMixin {
     final lowMem = h.ramAvailMib < 4096;
     final swapUsedGiB = (h.swapUsedMib / 1024.0).toStringAsFixed(1);
     final swapTotalGiB = (h.swapTotalMib / 1024.0).toStringAsFixed(1);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return Card(
-      margin: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-      elevation: 1,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  lowMem ? Icons.warning_amber_rounded : Icons.memory,
-                  color: lowMem
-                      ? Colors.orange
-                      : Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '宿主机资源监控 · 内存 $usedGiB / $totalGiB GiB（可用 $availGiB GiB）',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                const Spacer(),
-                Text(
-                  'Swap $swapUsedGiB/$swapTotalGiB G · 负载 ${h.load1.toStringAsFixed(2)}',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: LinearProgressIndicator(
-                value: ratio,
-                minHeight: 7,
-                color: lowMem ? Colors.orange : null,
-              ),
-            ),
-            if (lowMem)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text(
-                  '可用内存低于 4 GiB，再启动大内存虚拟机可能触发 OOM 卡顿，建议先关闭闲置虚拟机。',
-                  style: TextStyle(fontSize: 12, color: Colors.orange.shade800),
+    final barColor = lowMem
+        ? Colors.orange
+        : ratio > 0.85
+            ? Colors.redAccent
+            : (isDark ? const Color(0xFF80CBC4) : const Color(0xFF546E7A));
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+      padding: const EdgeInsets.fromLTRB(16, 13, 16, 13),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1E2226) : Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+            color: isDark ? Colors.white.withOpacity(0.08) : Colors.black12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.memory_rounded,
+                  size: 19,
+                  color: lowMem ? Colors.orange : barColor),
+              const SizedBox(width: 8),
+              Text(
+                '宿主机内存',
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                  color: isDark ? Colors.white70 : Colors.black87,
                 ),
               ),
-          ],
-        ),
+              const SizedBox(width: 10),
+              Text(
+                '$usedGiB / $totalGiB GiB',
+                style: const TextStyle(
+                    fontWeight: FontWeight.w700, fontSize: 14),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '可用 $availGiB GiB',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: lowMem ? Colors.orange.shade800 : Colors.grey,
+                ),
+              ),
+              const Spacer(),
+              _specChip('Swap $swapUsedGiB/$swapTotalGiB G'),
+              const SizedBox(width: 6),
+              _specChip('负载 ${h.load1.toStringAsFixed(2)}'),
+            ],
+          ),
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(5),
+            child: LinearProgressIndicator(
+              value: ratio,
+              minHeight: 8,
+              backgroundColor:
+                  isDark ? Colors.white.withOpacity(0.08) : Colors.black12,
+              color: barColor,
+            ),
+          ),
+          if (lowMem)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded,
+                      size: 15, color: Colors.orange.shade800),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '可用内存低于 4 GiB，再启动大内存虚拟机可能触发 OOM，建议先关闭闲置虚拟机。',
+                      style: TextStyle(
+                          fontSize: 12, color: Colors.orange.shade800),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -495,220 +531,259 @@ class ManagerBodyState extends State<ManagerBody> with PreferencesMixin {
   Widget _buildVmCard(VmInfo vm) {
     final busy = _busyVms.contains(vm.name);
     final rssGiB = (vm.rssMib / 1024.0).toStringAsFixed(1);
-    final specs = [
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    // 规格信息拆成独立的小标签，避免长字符串截断
+    final specChips = <String>[
       if (vm.cpuCores.isNotEmpty) '${vm.cpuCores} 核',
       if (vm.ram.isNotEmpty) vm.ram,
       if (vm.resolution.isNotEmpty) vm.resolution,
-      if (vm.bridge.isNotEmpty) '网络: ${vm.bridge}',
-      if (vm.ip.isNotEmpty) 'IP: ${vm.ip}',
+      if (vm.bridge.isNotEmpty) '${vm.bridge}',
+      if (vm.ip.isNotEmpty) vm.ip,
       if (vm.spicePort != null && vm.spicePort!.isNotEmpty)
-        'SPICE:${vm.spicePort}',
-      if (vm.hdcPort != null && vm.hdcPort!.isNotEmpty) 'HDC:${vm.hdcPort}',
-    ].join(' · ');
+        'SPICE ${vm.spicePort}',
+      if (vm.hdcPort != null && vm.hdcPort!.isNotEmpty) 'HDC ${vm.hdcPort}',
+    ];
 
     return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      margin: const EdgeInsets.fromLTRB(16, 7, 16, 7),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        padding: const EdgeInsets.fromLTRB(16, 15, 12, 15),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            Row(
-              children: [
-                _buildOsIcon(vm),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+            // ---- 左侧：图标 + 信息 ----
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // 第一行：标题 + 状态
+                  Row(
                     children: [
-                      Row(
-                        children: [
-                          Text(
-                            vm.title,
-                            style: const TextStyle(
-                                fontSize: 16, fontWeight: FontWeight.bold),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: vm.active
-                                  ? Colors.green.withOpacity(0.15)
-                                  : Colors.grey.withOpacity(0.15),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Text(
-                              vm.active ? '运行中' : '已关机',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: vm.active
-                                    ? Colors.green.shade700
-                                    : Colors.grey.shade700,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 7, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .secondaryContainer,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              vm.graphics.isNotEmpty
-                                  ? '${vm.backend} · ${vm.graphics}'
-                                  : vm.backend,
-                              style: const TextStyle(fontSize: 11),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        specs,
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                      if (vm.active)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Text(
-                            'PID ${vm.pid ?? "-"} · 实时 CPU ${vm.cpuPercent.toStringAsFixed(1)}% · 内存占用 $rssGiB GiB',
-                            style: TextStyle(
-                                fontSize: 12,
-                                color: Theme.of(context).colorScheme.primary,
-                                fontWeight: FontWeight.w500),
-                          ),
+                      _buildOsIcon(vm),
+                      const SizedBox(width: 12),
+                      Flexible(
+                        child: Text(
+                          vm.title,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 15.5, fontWeight: FontWeight.w700),
                         ),
+                      ),
+                      const SizedBox(width: 10),
+                      _statusPill(vm.active),
                     ],
                   ),
-                ),
-                if (busy)
-                  const Padding(
-                    padding: EdgeInsets.only(right: 8),
-                    child: SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2)),
+                  const SizedBox(height: 8),
+                  // 第二行：规格标签
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      ...specChips.map((s) => _specChip(s)),
+                      _specChip(vm.backend, mono: true),
+                    ],
                   ),
-                if (!vm.active)
-                  FilledButton.icon(
-                    onPressed: busy
-                        ? null
-                        : () => _runVmAction(vm, [], doneMessage: '启动指令已下发'),
-                    icon: const Icon(Icons.play_arrow, size: 18),
-                    label: const Text('启动'),
-                  )
-                else ...[
+                  if (vm.active) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Icon(Icons.circle,
+                            size: 7,
+                            color: Colors.green.shade500),
+                        const SizedBox(width: 6),
+                        Text(
+                          'PID ${vm.pid ?? "-"} · CPU ${vm.cpuPercent.toStringAsFixed(1)}% · 内存 $rssGiB GiB',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: isDark
+                                ? Colors.green.shade300
+                                : Colors.green.shade800,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            // ---- 右侧：动作按钮 ----
+            if (busy)
+              const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+            else if (!vm.active)
+              FilledButton.icon(
+                onPressed: () =>
+                    _runVmAction(vm, [], doneMessage: '启动指令已下发'),
+                icon: const Icon(Icons.play_arrow_rounded, size: 19),
+                label: const Text('启动'),
+              )
+            else
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
                   OutlinedButton.icon(
-                    onPressed: busy
-                        ? null
-                        : () => _runVmAction(vm, ['--focus-display'],
+                    onPressed: () =>
+                        _runVmAction(vm, ['--focus-display'],
                             refreshAfter: false),
-                    icon: const Icon(Icons.monitor, size: 17),
+                    icon: const Icon(Icons.monitor_outlined, size: 17),
                     label: Text(vm.backend == 'libvirt' && !_spicy
                         ? '画面(缺spicy)'
                         : '画面'),
                   ),
-                  const SizedBox(width: 6),
                   if (vm.backend == 'openharmony' ||
-                      (vm.sshPort != null && vm.sshPort!.isNotEmpty))
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: OutlinedButton.icon(
-                        onPressed: busy ? null : () => _openTerminal(vm),
-                        icon: const Icon(Icons.terminal, size: 17),
-                        label: const Text('终端'),
-                      ),
+                      (vm.sshPort != null && vm.sshPort!.isNotEmpty)) ...[
+                    const SizedBox(width: 6),
+                    OutlinedButton.icon(
+                      onPressed: () => _openTerminal(vm),
+                      icon: const Icon(Icons.terminal, size: 17),
+                      label: const Text('终端'),
                     ),
+                  ],
+                  const SizedBox(width: 6),
                   FilledButton.tonalIcon(
-                    onPressed: busy ? null : () => _showStopDialog(vm),
-                    icon: const Icon(Icons.power_settings_new,
-                        size: 17, color: Colors.red),
+                    onPressed: () => _showStopDialog(vm),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.red.withOpacity(0.10),
+                      foregroundColor: Colors.red.shade700,
+                    ),
+                    icon: const Icon(Icons.power_settings_new, size: 17),
                     label: const Text('关机'),
                   ),
                 ],
-                PopupMenuButton<String>(
-                  tooltip: '更多控制与配置',
-                  onSelected: (val) async {
-                    switch (val) {
-                      case 'screenshot':
-                        await _runVmAction(vm, ['--screenshot'],
-                            doneMessage: '截图已保存', refreshAfter: false);
-                        break;
-                      case 'unlock':
-                        await _runVmAction(vm, ['--unlock'],
-                            doneMessage: '已发送唤醒/解锁', refreshAfter: false);
-                        break;
-                      case 'agent':
-                        await _checkAgentStatus(vm);
-                        break;
-                      case 'config':
-                        await _showEditConfigDialog(vm);
-                        break;
-                      case 'delete':
-                        await _confirmDelete(vm);
-                        break;
-                    }
-                  },
-                  itemBuilder: (ctx) => [
-                    if (vm.active)
-                      const PopupMenuItem(
-                        value: 'screenshot',
-                        child: ListTile(
-                          leading: Icon(Icons.camera_alt_outlined),
-                          title: Text('一键截图'),
-                          dense: true,
-                        ),
-                      ),
-                    if (vm.active &&
-                        (vm.backend == 'reims' || vm.backend == 'openharmony'))
-                      const PopupMenuItem(
-                        value: 'unlock',
-                        child: ListTile(
-                          leading: Icon(Icons.lock_open),
-                          title: Text('唤醒 / 一键解锁'),
-                          dense: true,
-                        ),
-                      ),
-                    if (vm.agentCli.isNotEmpty)
-                      const PopupMenuItem(
-                        value: 'agent',
-                        child: ListTile(
-                          leading: Icon(Icons.smart_toy_outlined),
-                          title: Text('检测 Agent 控制状态'),
-                          dense: true,
-                        ),
-                      ),
-                    const PopupMenuItem(
-                      value: 'config',
-                      child: ListTile(
-                        leading: Icon(Icons.tune),
-                        title: Text('硬件与显示配置'),
-                        dense: true,
-                      ),
+              ),
+            const SizedBox(width: 2),
+            PopupMenuButton<String>(
+              tooltip: '更多控制与配置',
+              icon: Icon(Icons.more_vert, color: scheme.onSurfaceVariant),
+              onSelected: (val) async {
+                switch (val) {
+                  case 'screenshot':
+                    await _runVmAction(vm, ['--screenshot'],
+                        doneMessage: '截图已保存', refreshAfter: false);
+                    break;
+                  case 'unlock':
+                    await _runVmAction(vm, ['--unlock'],
+                        doneMessage: '已发送唤醒/解锁', refreshAfter: false);
+                    break;
+                  case 'agent':
+                    await _checkAgentStatus(vm);
+                    break;
+                  case 'config':
+                    await _showEditConfigDialog(vm);
+                    break;
+                  case 'delete':
+                    await _confirmDelete(vm);
+                    break;
+                }
+              },
+              itemBuilder: (ctx) => [
+                if (vm.active)
+                  const PopupMenuItem(
+                    value: 'screenshot',
+                    child: ListTile(
+                      leading: Icon(Icons.camera_alt_outlined),
+                      title: Text('一键截图'),
+                      dense: true,
                     ),
-                    PopupMenuItem(
-                      value: 'delete',
-                      enabled: !vm.active && !vm.protected,
-                      child: ListTile(
-                        leading: Icon(Icons.delete_outline,
-                            color: (!vm.active && !vm.protected)
-                                ? Colors.red
-                                : Colors.grey),
-                        title: Text(vm.protected ? '受保护虚拟机（禁止误删）' : '删除虚拟机'),
-                        dense: true,
-                      ),
+                  ),
+                if (vm.active &&
+                    (vm.backend == 'reims' || vm.backend == 'openharmony'))
+                  const PopupMenuItem(
+                    value: 'unlock',
+                    child: ListTile(
+                      leading: Icon(Icons.lock_open),
+                      title: Text('唤醒 / 一键解锁'),
+                      dense: true,
                     ),
-                  ],
+                  ),
+                if (vm.agentCli.isNotEmpty)
+                  const PopupMenuItem(
+                    value: 'agent',
+                    child: ListTile(
+                      leading: Icon(Icons.smart_toy_outlined),
+                      title: Text('检测 Agent 控制状态'),
+                      dense: true,
+                    ),
+                  ),
+                const PopupMenuItem(
+                  value: 'config',
+                  child: ListTile(
+                    leading: Icon(Icons.tune),
+                    title: Text('硬件与显示配置'),
+                    dense: true,
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'delete',
+                  enabled: !vm.active && !vm.protected,
+                  child: ListTile(
+                    leading: Icon(Icons.delete_outline,
+                        color: (!vm.active && !vm.protected)
+                            ? Colors.red
+                            : Colors.grey),
+                    title: Text(vm.protected ? '受保护虚拟机（禁止误删）' : '删除虚拟机'),
+                    dense: true,
+                  ),
                 ),
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// 状态胶囊：运行中 / 已关机
+  Widget _statusPill(bool active) {
+    final color = active ? Colors.green : Colors.grey;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.circle, size: 7, color: active ? Colors.green : Colors.grey),
+          const SizedBox(width: 5),
+          Text(
+            active ? '运行中' : '已关机',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: active ? Colors.green.shade700 : Colors.grey.shade600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 规格小标签
+  Widget _specChip(String text, {bool mono = false}) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: isDark
+            ? Colors.white.withOpacity(0.06)
+            : Colors.black.withOpacity(0.04),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontFamily: mono ? 'monospace' : null,
+          color: isDark ? Colors.white70 : Colors.black54,
         ),
       ),
     );

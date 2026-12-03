@@ -62,17 +62,65 @@ class _AppState extends State<App> with PreferencesMixin {
           return Consumer<AppSettings>(
             builder: (context, appSettings, _) => MaterialApp(
               theme: ThemeData(
-                  useMaterial3: true,
-                  colorScheme: ColorScheme.fromSwatch(
-                    primarySwatch: Colors.pink,
-                    backgroundColor: Colors.white,
-                  )),
+                useMaterial3: true,
+                colorScheme: ColorScheme.fromSeed(
+                  seedColor: const Color(0xFF546E7A),
+                  brightness: Brightness.light,
+                ),
+                scaffoldBackgroundColor: const Color(0xFFF5F6F8),
+                cardTheme: CardTheme(
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(color: Colors.black.withOpacity(0.06)),
+                  ),
+                  color: Colors.white,
+                ),
+                appBarTheme: const AppBarTheme(
+                  backgroundColor: Color(0xFF263238),
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  centerTitle: false,
+                ),
+                filledButtonTheme: FilledButtonThemeData(
+                  style: FilledButton.styleFrom(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 12),
+                  ),
+                ),
+                outlinedButtonTheme: OutlinedButtonThemeData(
+                  style: OutlinedButton.styleFrom(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 12),
+                  ),
+                ),
+              ),
               darkTheme: ThemeData(
                 useMaterial3: true,
-                colorScheme: ColorScheme.fromSwatch(
-                  primarySwatch: Colors.pink,
-                  backgroundColor: darkGrey.shade700,
+                colorScheme: ColorScheme.fromSeed(
+                  seedColor: const Color(0xFF80CBC4),
                   brightness: Brightness.dark,
+                ),
+                scaffoldBackgroundColor: const Color(0xFF14171A),
+                cardTheme: CardTheme(
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(color: Colors.white.withOpacity(0.08)),
+                  ),
+                  color: const Color(0xFF1E2226),
+                ),
+                appBarTheme: const AppBarTheme(
+                  backgroundColor: Color(0xFF14171A),
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  centerTitle: false,
                 ),
               ),
               themeMode: appSettings.themeMode,

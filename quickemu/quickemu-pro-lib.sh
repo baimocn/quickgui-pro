@@ -474,9 +474,22 @@ _qe_pro_dispatch() {
           fi
           ;;
         android)
-          # 打开 VNC 查看器连到本地 VNC（android-vm 默认 5906）
+          # Android 画面：优先 scrcpy（实时操控，无需 VNC 客户端）
+          local adb_port="${QE_ANDROID_ADB_PORT:-15555}"
           local vnc_port="${QE_ANDROID_VNC_PORT:-5906}"
-          DISPLAY="${DISPLAY:-:0}" nohup vncviewer "127.0.0.1:${vnc_port}" >/dev/null 2>&1 </dev/null &
+          local wid
+          wid=$(DISPLAY="${DISPLAY:-:0}" xdotool search --name "Android" 2>/dev/null | tail -n 1 || true)
+          if [ -n "$wid" ]; then
+            DISPLAY="${DISPLAY:-:0}" xdotool windowactivate "$wid" 2>/dev/null || true
+          elif command -v scrcpy >/dev/null 2>&1; then
+            DISPLAY="${DISPLAY:-:0}" nohup scrcpy --serial "127.0.0.1:${adb_port}" \
+              --window-title "Android-x86 9.0" >/dev/null 2>&1 </dev/null &
+          elif command -v vncviewer >/dev/null 2>&1; then
+            DISPLAY="${DISPLAY:-:0}" nohup vncviewer "127.0.0.1:${vnc_port}" >/dev/null 2>&1 </dev/null &
+          else
+            echo "ERROR: 需要 scrcpy 或 vncviewer 才能打开 Android 画面" >&2
+            return 1
+          fi
           ;;
         reims)
           local wid
