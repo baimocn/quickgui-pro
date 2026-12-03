@@ -99,14 +99,19 @@ vm_start() {
   console_cmd "ndc network route add 100 eth0 0.0.0.0/0 10.0.2.2"
   console_cmd "ndc resolver setnetdns 100 '' 223.5.5.5 119.29.29.29"
   console_cmd "ndc network default set 100"
-  # 4) adbd TCP
+  # 4) adbd TCP（adbd 起来后，后续用 adb 而非键盘注入，避免大写字母丢失）
   console_cmd "setprop service.adb.tcp.port ${GUEST_ADB_PORT}"
   console_cmd "stop adbd"
   console_cmd "start adbd"
   sleep 3
-  
+
   adb connect "127.0.0.1:${HOST_ADB_PORT}" >/dev/null 2>&1 || true
   sleep 2
+
+  # 5) 中文 locale —— 用 adb 设置（QEMU sendkey 注入会丢大写字母）
+  adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "setprop persist.sys.locale zh-CN" >/dev/null 2>&1 || true
+  adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "setprop persist.sys.language zh" >/dev/null 2>&1 || true
+  adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "setprop persist.sys.country CN" >/dev/null 2>&1 || true
   if adb devices 2>/dev/null | grep -q "${HOST_ADB_PORT}[[:space:]]*device"; then
     echo "android: 就绪 (adb 127.0.0.1:${HOST_ADB_PORT})"
   else
