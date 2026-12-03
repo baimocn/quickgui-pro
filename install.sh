@@ -15,7 +15,7 @@ ln -sf "${OPT_DIR}/quickemu/quickemu" "${BIN_DIR}/quickemu"
 ln -sf "${OPT_DIR}/quickemu/quickget" "${BIN_DIR}/quickget"
 
 echo "[2/4] Installing host-ctl bridge tools..."
-for tool in mac-vm-ctl mac-desktop ego-desktop ohos-ctl android-vm android-ctl; do
+for tool in mac-vm-ctl mac-desktop ego-desktop ohos-ctl android-vm android-ctl vm-snapshot vm-bridge win-qmp; do
   if [ -f "${ROOT_DIR}/host-ctl/${tool}" ]; then
     cp -a "${ROOT_DIR}/host-ctl/${tool}" "${BIN_DIR}/${tool}"
     chmod +x "${BIN_DIR}/${tool}"

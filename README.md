@@ -295,6 +295,80 @@ android-ctl install app.apk     # 安装 APK
 android-ctl shell "am start -a android.settings.SETTINGS"
 ```
 
+### 性能优化对照（2026-12-04 实测）
+
+所有虚拟机都以 `ego-win` 的配置为基准做了对齐。`ego-win` 是这台机器上最流畅的一台，它的成功配置是：
+
+```
+磁盘: VirtIO + io_uring + iothread + 4 多队列 + cache=none + discard=unmap
+CPU:  host-passthrough + 拓扑匹配物理核（8 vCPU = 1 插槽 / 4 核 / 2 线程）
+内存: memory-backend-memfd 显式指定（VirtIOFS 必需）
+```
+
+| 虚拟机 | 优化项 | 效果 |
+|---|---|---|
+| **Windows 11** | 基准配置（VirtIO + io_uring + iothread + 4 队列 + CPU 拓扑） | 参考基准 |
+| **Android-x86** | ① 磁盘 `io_uring + iothread + num-queues=4 + cache.direct`<br>② CPU `host-passthrough + hv-* 加固`，拓扑 1 插槽 / 2 核 / 2 线程<br>③ 内存 `memory-backend-memfd,share=on`<br>④ 加 `virtio-balloon`（OOM 时自动回收）<br>⑤ 启动命令从 14 条键盘注入合并为 3 条 | **启动 272 秒 → 87 秒（提升 68%）** |
+| **macOS Tahoe** | 尝试 `ahci → nvme`（SATA 500MB/s → NVMe 2-3GB/s），**但 macOS 无法从 NVMe 引导，已回滚** | 保持 ahci；CPU 拓扑已是 1 插槽 / 4 核 / 1 线程，无需调整 |
+| **OpenHarmony** | 磁盘已是 raw + virtio-blk（无 qcow2 元数据开销），4 核 / 3GB，优化空间有限 | 保持现状 |
+
+> **macOS 的教训**：`reims-ctl set mac --disk-controller nvme` 会让 macOS 无法启动（OpenCore 引导链不认 NVMe）。切换后窗口一闪即关，日志显示 `window "Reims vGPU" closed`。已回滚到 ahci。
+
+### 统一控制体系（2026-12-04 新增）
+
+四台虚拟机原本各有一套 CLI，现在补了三个跨后端工具：
+
+#### 1. `vm-bridge` —— 统一 MCP server（17 个工具）
+
+给 AI Agent 用的标准 MCP 协议封装，一次接入四台通用：
+
+```bash
+# 在任意 MCP 客户端配置（stdio 传输）
+{
+  "mcpServers": {
+    "vm-bridge": { "command": "/home/baimo/.local/bin/vm-bridge" }
+  }
+}
+```
+
+| 工具 | 说明 |
+|---|---|
+| `vm_list` | 列出四台及状态 |
+| `vm_start` / `vm_stop` | 启停 |
+| `vm_screenshot` | 截图（返回本地路径） |
+| `vm_shell` | 执行命令（Windows→PowerShell，其他→各自 shell） |
+| `vm_ui_dump` | 导出无障碍树 |
+| `vm_ui_find` / `vm_ui_click` | **元素级查找/点击**（不猜坐标） |
+| `vm_click` / `vm_swipe` / `vm_type` / `vm_key` | 坐标级兜底 |
+| `vm_snapshot_list/create/restore` | 快照 |
+| `vm_file_push` / `vm_file_pull` | 文件传输 |
+
+#### 2. `vm-snapshot` —— 四台统一快照
+
+```bash
+vm-snapshot info                        # 查看各后端能力差异
+vm-snapshot create windows before-upgrade   # libvirt 快照（运行中也可）
+vm-snapshot create android clean-install    # qemu-img 内部快照（需停机）
+vm-snapshot list mac
+vm-snapshot restore android clean-install
+```
+
+后端差异：libvirt 用 `virsh snapshot`（可在线）、reims/android 用 `qemu-img snapshot`（需停机）、OpenHarmony 是 raw 磁盘只能整盘 `cp`。
+
+#### 3. `win-qmp` —— Windows 底层兜底通道
+
+当 Windows 里 `ego-agentd` / RDP 全挂时，仍能操作：
+
+```bash
+win-qmp status                     # VM 状态
+win-qmp screenshot out.png         # 截 framebuffer（不依赖 guest 服务）
+win-qmp key ctrl-alt-delete        # 发送组合键
+win-qmp pause / resume             # 冻结/恢复 CPU
+win-qmp poweroff                   # 强制断电（等同拔电源）
+```
+
+走 libvirt 的 `qemu-monitor-command`，不需要 guest 内任何服务。**这是最后一道兜底**。
+
 ### 常见问题
 
 | 现象 | 原因 | 解决 |

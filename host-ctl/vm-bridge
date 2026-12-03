@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""
+vm-bridge — 四台异构虚拟机的统一控制 MCP server（stdio 传输，零外部依赖）
+
+后端：
+  windows     → ego-desktop（Windows UI Automation 无障碍树）+ ego-browser（浏览器）
+  macos       → mac-desktop（macOS AX via SSH）+ mac-vm-ctl（QMP 底层）
+  android     → android-ctl（adb + uiautomator2 + scrcpy）
+  openharmony → ohos-ctl（HDC root）
+
+MCP 工具：
+  vm_list                     列出四台及其状态
+  vm_start / vm_stop / vm_restart
+  vm_screenshot               截图（返回本地路径）
+  vm_shell                    在 guest 内执行命令
+  vm_ui_dump                  导出 UI 层级
+  vm_ui_find                  按文本/resourceId 查找元素
+  vm_ui_click                 按文本/resourceId 点击元素（元素级，不猜坐标）
+  vm_click / vm_swipe / vm_type / vm_key    坐标级操作
+  vm_snapshot_list/create/restore
+  vm_file_push / vm_file_pull
+
+设计原则：
+  1. 元素级优先（无障碍树），坐标操作作为兜底
+  2. 每台后端差异全部收敛在本文件，上层只看到统一接口
+  3. 所有命令都有超时，不会挂死
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+SHOT_DIR = HOME / "vm" / "shots"
+BIN = HOME / ".local" / "bin"
+
+VMS = {
+    "windows": {
+        "backend": "libvirt",
+        "title": "Windows 11 (ego-win)",
+        "start": ["virsh", "-c", "qemu:///system", "start", "ego-win"],
+        "stop": ["virsh", "-c", "qemu:///system", "shutdown", "ego-win"],
+        "state": ["virsh", "-c", "qemu:///system", "domstate", "ego-win"],
+        "running_value": "运行",
+        "ctl": BIN / "ego-desktop",
+        "shot": None,  # 通过 ego-desktop 截图
+        "shell_prefix": [str(BIN / "ego-desktop"), "ps"],
+    },
+    "macos": {
+        "backend": "reims",
+        "title": "macOS Tahoe 26.7",
+        "start": [str(BIN / "reims-ctl"), "start", "mac"],
+        "stop": [str(BIN / "reims-ctl"), "stop", "mac"],
+        "state": None,
+        "running_value": None,
+        "ctl": BIN / "mac-desktop",
+        "shot": [str(BIN / "mac-vm-ctl"), "screenshot"],
+        "shell_prefix": [str(BIN / "mac-desktop"), "run"],
+    },
+    "android": {
+        "backend": "qemu",
+        "title": "Android-x86 9.0",
+        "start": [str(BIN / "android-vm"), "start"],
+        "stop": [str(BIN / "android-vm"), "stop"],
+        "state": None,
+        "running_value": None,
+        "ctl": BIN / "android-ctl",
+        "shot": [str(BIN / "android-ctl"), "screenshot"],
+        "shell_prefix": [str(BIN / "android-ctl"), "shell"],
+    },
+    "openharmony": {
+        "backend": "openharmony",
+        "title": "OpenHarmony 7.0 (Oniro)",
+        "start": None,  # 通过 run.sh 手动启动
+        "stop": [str(BIN / "ohos-ctl"), "shell", "reboot -p"],
+        "state": None,
+        "running_value": None,
+        "ctl": BIN / "ohos-ctl",
+        "shot": [str(BIN / "ohos-ctl"), "screenshot"],
+        "shell_prefix": [str(BIN / "ohos-ctl"), "shell"],
+    },
+}
+
+
+def run(cmd, timeout=60, input_text=None):
+    """执行命令，返回 (ok, stdout, stderr)。"""
+    try:
+        p = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout,
+            input=input_text, env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")},
+        )
+        return p.returncode == 0, p.stdout.strip(), p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return False, "", f"timeout after {timeout}s"
+    except Exception as e:
+        return False, "", str(e)
+
+
+def vm_running(name):
+    cfg = VMS[name]
+    if name == "windows":
+        ok, out, _ = run(["virsh", "-c", "qemu:///system", "domstate", "ego-win"], timeout=10)
+        return ok and "运行" in out
+    if name == "macos":
+        pid_file = HOME / ".local/share/reims-ctl/vms/mac/qemu.pid"
+        if not pid_file.exists():
+            return False
+        try:
+            os.kill(int(pid_file.read_text().strip()), 0)
+            return True
+        except Exception:
+            return False
+    if name == "android":
+        ok, out, _ = run(["pgrep", "-f", r"^qemu-system-x86_64 .*android\.qcow2"], timeout=5)
+        return ok and out.strip() != ""
+    if name == "openharmony":
+        ok, out, _ = run(["pgrep", "-f", "qemu-system.*openharmony"], timeout=5)
+        return ok and out.strip() != ""
+    return False
+
+
+# ---------------------------------------------------------------- MCP 协议
+
+def send(msg):
+    data = json.dumps(msg, ensure_ascii=False)
+    sys.stdout.write(f"Content-Length: {len(data.encode())}\r\n\r\n{data}")
+    sys.stdout.flush()
+
+
+def respond(id_, result):
+    send({"jsonrpc": "2.0", "id": id_, "result": result})
+
+
+def error(id_, code, message):
+    send({"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}})
+
+
+TOOLS = [
+    {"name": "vm_list", "description": "列出四台虚拟机及其运行状态",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "vm_start", "description": "启动指定虚拟机",
+     "inputSchema": {"type": "object", "properties": {"vm": {"type": "string", "enum": list(VMS)}}, "required": ["vm"]}},
+    {"name": "vm_stop", "description": "关闭指定虚拟机",
+     "inputSchema": {"type": "object", "properties": {"vm": {"type": "string", "enum": list(VMS)}}, "required": ["vm"]}},
+    {"name": "vm_screenshot", "description": "截取虚拟机画面，返回本地 PNG 路径",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "path": {"type": "string", "description": "输出路径，省略则自动生成"}}, "required": ["vm"]}},
+    {"name": "vm_shell", "description": "在虚拟机内执行命令（Windows 走 PowerShell，macOS/Android/OHOS 走各自 shell）",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "command": {"type": "string"}}, "required": ["vm", "command"]}},
+    {"name": "vm_ui_dump", "description": "导出 UI 层级（无障碍树）",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "path": {"type": "string"}}, "required": ["vm"]}},
+    {"name": "vm_ui_find", "description": "按文本查找 UI 元素（元素级，不猜坐标）",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "selector": {"type": "string", "description": "如 text=\"设置\" 或 resourceId=\"com.foo:id/btn\""}},
+         "required": ["vm", "selector"]}},
+    {"name": "vm_ui_click", "description": "按文本/ID 点击 UI 元素（元素级）",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "selector": {"type": "string"}}, "required": ["vm", "selector"]}},
+    {"name": "vm_click", "description": "坐标点击（兜底，优先用 vm_ui_click）",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["vm", "x", "y"]}},
+    {"name": "vm_swipe", "description": "滑动/拖拽",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "x1": {"type": "integer"}, "y1": {"type": "integer"},
+         "x2": {"type": "integer"}, "y2": {"type": "integer"},
+         "ms": {"type": "integer", "default": 300}},
+         "required": ["vm", "x1", "y1", "x2", "y2"]}},
+    {"name": "vm_type", "description": "输入文本",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "text": {"type": "string"}}, "required": ["vm", "text"]}},
+    {"name": "vm_key", "description": "发送按键（如 KEYCODE_ENTER / Return）",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "key": {"type": "string"}}, "required": ["vm", "key"]}},
+    {"name": "vm_snapshot_list", "description": "列出快照",
+     "inputSchema": {"type": "object", "properties": {"vm": {"type": "string", "enum": list(VMS)}}, "required": ["vm"]}},
+    {"name": "vm_snapshot_create", "description": "创建快照",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "name": {"type": "string"}}, "required": ["vm"]}},
+    {"name": "vm_snapshot_restore", "description": "恢复快照",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "name": {"type": "string"}}, "required": ["vm", "name"]}},
+    {"name": "vm_file_push", "description": "把本地文件推入虚拟机",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "local": {"type": "string"}, "remote": {"type": "string"}},
+         "required": ["vm", "local", "remote"]}},
+    {"name": "vm_file_pull", "description": "从虚拟机拉取文件",
+     "inputSchema": {"type": "object", "properties": {
+         "vm": {"type": "string", "enum": list(VMS)},
+         "remote": {"type": "string"}, "local": {"type": "string"}},
+         "required": ["vm", "remote", "local"]}},
+]
+
+
+def tool_vm_list(_args):
+    lines = ["虚拟机状态："]
+    for name, cfg in VMS.items():
+        st = "运行中" if vm_running(name) else "已关机"
+        lines.append(f"  {name:12s} {cfg['backend']:12s} {st:6s} {cfg['title']}")
+    return "\n".join(lines)
+
+
+def tool_vm_start(args):
+    name = args["vm"]
+    if vm_running(name):
+        return f"{name} 已在运行"
+    cfg = VMS[name]
+    if not cfg["start"]:
+        return f"{name} 没有自动启动命令，请手动启动（OpenHarmony 用 run.sh）"
+    ok, out, err = run(cfg["start"], timeout=180)
+    return f"{'OK' if ok else 'FAIL'}: {out or err}"
+
+
+def tool_vm_stop(args):
+    name = args["vm"]
+    if not vm_running(name):
+        return f"{name} 已是关机状态"
+    cfg = VMS[name]
+    ok, out, err = run(cfg["stop"], timeout=90)
+    return f"{'OK' if ok else 'FAIL'}: {out or err}"
+
+
+def tool_vm_screenshot(args):
+    name = args["vm"]
+    if not vm_running(name):
+        return f"ERROR: {name} 未运行"
+    path = args.get("path") or str(SHOT_DIR / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.png")
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    cfg = VMS[name]
+    if name == "windows":
+        # ego-desktop 的截图接口
+        ok, out, err = run([str(BIN / "ego-desktop"), "screenshot", path], timeout=60)
+    elif cfg["shot"]:
+        cmd = list(cfg["shot"]) + ([path] if name != "macos" else [path])
+        ok, out, err = run(cmd, timeout=60)
+        # mac-vm-ctl screenshot <path>
+        if name == "macos":
+            ok, out, err = run([str(BIN / "mac-vm-ctl"), "screenshot", path], timeout=60)
+    else:
+        return f"ERROR: {name} 不支持截图"
+    if ok and Path(path).exists():
+        return f"OK: {path}"
+    return f"FAIL: {err or out}"
+
+
+def tool_vm_shell(args):
+    name = args["vm"]
+    if not vm_running(name):
+        return f"ERROR: {name} 未运行"
+    cfg = VMS[name]
+    ok, out, err = run(cfg["shell_prefix"] + [args["command"]], timeout=90)
+    return out if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_ui_dump(args):
+    name = args["vm"]
+    if not vm_running(name):
+        return f"ERROR: {name} 未运行"
+    path = args.get("path") or str(SHOT_DIR / f"{name}-ui-{time.strftime('%Y%m%d-%H%M%S')}.xml")
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "dump", path], timeout=60)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "dump", path], timeout=60)
+    elif name == "windows":
+        ok, out, err = run([str(BIN / "ego-desktop"), "dump", path], timeout=60)
+    elif name == "macos":
+        ok, out, err = run([str(BIN / "mac-desktop"), "dump", path], timeout=60)
+    else:
+        return f"ERROR: {name} 不支持 UI dump"
+    return f"OK: {path}" if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_ui_find(args):
+    name = args["vm"]
+    sel = args["selector"]
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "element", "find", sel], timeout=60)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "find", sel], timeout=60)
+    else:
+        ok, out, err = run([str(BIN / "ego-desktop" if name == "windows" else "mac-desktop"), "find", sel], timeout=60)
+    return out if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_ui_click(args):
+    name = args["vm"]
+    sel = args["selector"]
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "element", "click", sel], timeout=60)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "click-element", sel], timeout=60)
+    else:
+        ok, out, err = run([str(BIN / "ego-desktop" if name == "windows" else "mac-desktop"), "click", sel], timeout=60)
+    return out if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_click(args):
+    name, x, y = args["vm"], args["x"], args["y"]
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "click", str(x), str(y)], timeout=30)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "click", str(x), str(y)], timeout=30)
+    elif name == "macos":
+        ok, out, err = run([str(BIN / "mac-vm-ctl"), "click", str(x), str(y)], timeout=30)
+    else:
+        return f"ERROR: {name} 坐标点击需用专用工具"
+    return "OK" if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_swipe(args):
+    name = args["vm"]
+    ms = args.get("ms", 300)
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "swipe", str(args["x1"]), str(args["y1"]),
+                            str(args["x2"]), str(args["y2"]), str(ms)], timeout=30)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "swipe", str(args["x1"]), str(args["y1"]),
+                            str(args["x2"]), str(args["y2"]), str(ms)], timeout=30)
+    else:
+        return f"ERROR: {name} 不支持 swipe（用 vm_click 或专用工具）"
+    return "OK" if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_type(args):
+    name, text = args["vm"], args["text"]
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "type", text], timeout=30)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "type", "0", text], timeout=30)
+    else:
+        return f"ERROR: {name} 请用 vm_shell 或专用工具输入"
+    return "OK" if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_key(args):
+    name, key = args["vm"], args["key"]
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "key", key], timeout=30)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "key", key], timeout=30)
+    else:
+        return f"ERROR: {name} 请用 vm_shell"
+    return "OK" if ok else f"FAIL: {err or out}"
+
+
+def tool_snapshot(args, action):
+    cmd = [str(BIN / "vm-snapshot"), action, args["vm"]]
+    if "name" in args:
+        cmd.append(args["name"])
+    ok, out, err = run(cmd, timeout=120)
+    return out if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_file_push(args):
+    name = args["vm"]
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "push", args["local"], args["remote"]], timeout=180)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "push", args["local"], args["remote"]], timeout=180)
+    else:
+        return f"ERROR: {name} 请用 vm_shell + scp/virtiofs"
+    return "OK" if ok else f"FAIL: {err or out}"
+
+
+def tool_vm_file_pull(args):
+    name = args["vm"]
+    if name == "android":
+        ok, out, err = run([str(BIN / "android-ctl"), "pull", args["remote"], args["local"]], timeout=180)
+    elif name == "openharmony":
+        ok, out, err = run([str(BIN / "ohos-ctl"), "pull", args["remote"], args["local"]], timeout=180)
+    else:
+        return f"ERROR: {name} 请用 vm_shell + scp/virtiofs"
+    return "OK" if ok else f"FAIL: {err or out}"
+
+
+HANDLERS = {
+    "vm_list": tool_vm_list,
+    "vm_start": tool_vm_start,
+    "vm_stop": tool_vm_stop,
+    "vm_screenshot": tool_vm_screenshot,
+    "vm_shell": tool_vm_shell,
+    "vm_ui_dump": tool_vm_ui_dump,
+    "vm_ui_find": tool_vm_ui_find,
+    "vm_ui_click": tool_vm_ui_click,
+    "vm_click": tool_vm_click,
+    "vm_swipe": tool_vm_swipe,
+    "vm_type": tool_vm_type,
+    "vm_key": tool_vm_key,
+    "vm_snapshot_list": lambda a: tool_snapshot(a, "list"),
+    "vm_snapshot_create": lambda a: tool_snapshot(a, "create"),
+    "vm_snapshot_restore": lambda a: tool_snapshot(a, "restore"),
+    "vm_file_push": tool_vm_file_push,
+    "vm_file_pull": tool_vm_file_pull,
+}
+
+
+def handle(msg):
+    method = msg.get("method")
+    id_ = msg.get("id")
+
+    if method == "initialize":
+        respond(id_, {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "vm-bridge", "version": "1.0.0"},
+        })
+    elif method == "tools/list":
+        respond(id_, {"tools": TOOLS})
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        name = params.get("name")
+        args = params.get("arguments", {})
+        handler = HANDLERS.get(name)
+        if not handler:
+            error(id_, -32601, f"unknown tool: {name}")
+            return
+        try:
+            result = handler(args)
+            respond(id_, {"content": [{"type": "text", "text": result}]})
+        except Exception as e:
+            respond(id_, {"content": [{"type": "text", "text": f"ERROR: {e}"}], "isError": True})
+    elif method in ("notifications/initialized", "notifications/cancelled"):
+        pass  # 无需响应
+    else:
+        if id_ is not None:
+            error(id_, -32601, f"unknown method: {method}")
+
+
+def _read_exact(stream, n):
+    """从二进制流精确读取 n 字节。"""
+    chunks = []
+    got = 0
+    while got < n:
+        chunk = stream.read(n - got)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def main():
+    # 逐行读 header，直到空行；再按 Content-Length 精确读 body。
+    while True:
+        length = None
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                return  # EOF
+            stripped = line.strip()
+            if stripped == b"":
+                break  # header 结束
+            if stripped.lower().startswith(b"content-length:"):
+                try:
+                    length = int(stripped.split(b":", 1)[1].strip())
+                except ValueError:
+                    length = None
+        if length is None:
+            continue
+        body = _read_exact(sys.stdin.buffer, length)
+        if body is None:
+            return
+        try:
+            handle(json.loads(body.decode()))
+        except json.JSONDecodeError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

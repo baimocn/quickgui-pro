@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# vm-snapshot — 四台虚拟机的统一快照管理（libvirt / reims / openharmony / android）
+#
+# 后端差异：
+#   libvirt      → virsh snapshot-*（外部快照，走 qcow2）
+#   reims(macOS) → qemu-img snapshot（停机快照，内部快照）
+#   android      → qemu-img snapshot（停机快照）
+#   openharmony  → 磁盘是 raw，不支持快照 → 只能整盘 cp / reflink
+#
+# 用法：
+#   vm-snapshot list <vm>
+#   vm-snapshot create <vm> [name]      # 默认名 snap-YYYYmmdd-HHMMSS
+#   vm-snapshot restore <vm> <name>
+#   vm-snapshot delete <vm> <name>
+#   vm-snapshot info <vm>
+
+VIRSH_URI="qemu:///system"
+
+# 解析 vm 名 → backend + 磁盘路径
+resolve_vm() {
+  local vm="$1"
+  case "$vm" in
+    windows|windows-11|ego-win|windows-11-ego)
+      echo "libvirt|ego-win|"
+      ;;
+    mac|macos|macos-tahoe)
+      echo "reims|mac|${HOME}/.local/share/reims-ctl/vms/mac/disk.qcow2"
+      ;;
+    android|android-x86-9)
+      echo "qemu|android|${HOME}/vm/android/android.qcow2"
+      ;;
+    ohos|openharmony|openharmony-7.0)
+      echo "raw|openharmony|${HOME}/vm/openharmony/images/userdata.img"
+      ;;
+    *)
+      echo "ERROR|未知虚拟机: $vm（可选: windows|mac|android|openharmony）" >&2
+      return 1
+      ;;
+  esac
+}
+
+is_running() {
+  local backend="$1" vm="$2"
+  case "$backend" in
+    libvirt)
+      [ "$(virsh -c "$VIRSH_URI" domstate "$vm" 2>/dev/null | tr -d ' ')" = "运行" ] && return 0 || return 1
+      ;;
+    reims)
+      local pf="${HOME}/.local/share/reims-ctl/vms/${vm}/qemu.pid"
+      [ -f "$pf" ] && kill -0 "$(cat "$pf" 2>/dev/null)" 2>/dev/null && return 0 || return 1
+      ;;
+    qemu)
+      pgrep -f "^qemu-system-x86_64 .*android\.qcow2" >/dev/null 2>&1 && return 0 || return 1
+      ;;
+    raw)
+      pgrep -f "qemu-system.*openharmony" >/dev/null 2>&1 && return 0 || return 1
+      ;;
+  esac
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  info)
+    echo "支持的虚拟机："
+    echo "  ego-win / windows      → libvirt（virsh snapshot）"
+    echo "  mac / macos            → reims（qemu-img 内部快照）"
+    echo "  android                → qemu（qemu-img 内部快照）"
+    echo "  openharmony / ohos     → raw 磁盘（仅支持整盘备份，无快照）"
+    ;;
+
+  list)
+    vm="${1:?用法: vm-snapshot list <vm>}"
+    IFS='|' read -r backend name disk <<< "$(resolve_vm "$vm")"
+    echo "=== $vm ($backend) ==="
+    case "$backend" in
+      libvirt)
+        virsh -c "$VIRSH_URI" snapshot-list "$name" 2>&1
+        ;;
+      reims|qemu)
+        if is_running "$backend" "$name"; then
+          echo "（虚拟机运行中，qemu-img 需要停机才能列快照，以下为上次记录）" >&2
+        fi
+        qemu-img snapshot -l "$disk" 2>&1 || echo "（无快照或磁盘被占用）"
+        ;;
+      raw)
+        echo "raw 磁盘不支持快照。可用整盘备份："
+        echo "  cp --reflink=auto $disk ${disk}.backup-\$(date +%Y%m%d)"
+        ;;
+    esac
+    ;;
+
+  create)
+    vm="${1:?用法: vm-snapshot create <vm> [name]}"
+    snap="${2:-snap-$(date +%Y%m%d-%H%M%S)}"
+    IFS='|' read -r backend name disk <<< "$(resolve_vm "$vm")"
+    echo "创建快照: $vm / $snap"
+    case "$backend" in
+      libvirt)
+        virsh -c "$VIRSH_URI" snapshot-create-as "$name" "$snap" \
+          --description "vm-snapshot $(date '+%F %T')" 2>&1
+        ;;
+      reims|qemu)
+        if is_running "$backend" "$name"; then
+          echo "ERROR: 虚拟机正在运行。qemu-img 内部快照需要停机。" >&2
+          echo "       请先停止：$( [ "$backend" = reims ] && echo "reims-ctl stop $name" || echo "android-vm stop" )" >&2
+          exit 1
+        fi
+        qemu-img snapshot -c "$snap" "$disk" && echo "OK: $snap 已创建"
+        ;;
+      raw)
+        local bak="${disk}.backup-$(date +%Y%m%d-%H%M%S)"
+        echo "raw 磁盘：整盘备份到 $bak"
+        cp --reflink=auto "$disk" "$bak" && echo "OK: $bak"
+        ;;
+    esac
+    ;;
+
+  restore)
+    vm="${1:?用法: vm-snapshot restore <vm> <name>}"
+    snap="${2:?缺少快照名}"
+    IFS='|' read -r backend name disk <<< "$(resolve_vm "$vm")"
+    echo "恢复快照: $vm / $snap"
+    case "$backend" in
+      libvirt)
+        virsh -c "$VIRSH_URI" snapshot-revert "$name" "$snap" 2>&1
+        ;;
+      reims|qemu)
+        if is_running "$backend" "$name"; then
+          echo "ERROR: 虚拟机正在运行，请先停止。" >&2; exit 1
+        fi
+        qemu-img snapshot -a "$snap" "$disk" && echo "OK: 已恢复到 $snap"
+        ;;
+      raw)
+        echo "ERROR: raw 磁盘无快照，请手动从备份恢复。" >&2; exit 1
+        ;;
+    esac
+    ;;
+
+  delete)
+    vm="${1:?用法: vm-snapshot delete <vm> <name>}"
+    snap="${2:?缺少快照名}"
+    IFS='|' read -r backend name disk <<< "$(resolve_vm "$vm")"
+    echo "删除快照: $vm / $snap"
+    case "$backend" in
+      libvirt)
+        virsh -c "$VIRSH_URI" snapshot-delete "$name" "$snap" 2>&1
+        ;;
+      reims|qemu)
+        if is_running "$backend" "$name"; then
+          echo "ERROR: 虚拟机正在运行，请先停止。" >&2; exit 1
+        fi
+        qemu-img snapshot -d "$snap" "$disk" && echo "OK: 已删除"
+        ;;
+      raw)
+        echo "ERROR: raw 磁盘无快照。" >&2; exit 1
+        ;;
+    esac
+    ;;
+
+  *)
+    cat <<'EOF'
+Usage: vm-snapshot <command> [args]
+
+  info                       查看支持的虚拟机与后端能力
+  list   <vm>                列出快照
+  create <vm> [name]         创建快照（默认 snap-时间戳）
+  restore <vm> <name>        恢复快照
+  delete <vm> <name>         删除快照
+
+虚拟机别名：
+  windows / ego-win          libvirt 快照（运行中也可创建，外部快照）
+  mac / macos                qemu-img 内部快照（需停机）
+  android                    qemu-img 内部快照（需停机）
+  openharmony / ohos         raw 磁盘，仅支持整盘 cp 备份
+
+示例：
+  vm-snapshot create windows before-upgrade
+  vm-snapshot list windows
+  vm-snapshot create android clean-install      # 先 android-vm stop
+  vm-snapshot restore android clean-install
+EOF
+    ;;
+esac

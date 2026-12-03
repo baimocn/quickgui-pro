@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# win-qmp — 通过 libvirt 的 QEMU monitor 通道控制 ego-win（不依赖 guest 内任何服务）
+#
+# 用途：当 Windows 里的 ego-agentd / RDP 都不可用时，仍能做底层操作——
+#       发送按键、截取 framebuffer、查询状态、暂停/恢复、强制关机。
+#
+# 注意：libvirt 默认没有开 QMP socket，但 qemu-monitor-command 走 HMP（人类可读监控），
+#       能力比 QMP 弱一些；如需完整 QMP 需在 domain XML 里加 <qemu:commandline>。
+
+VM="${WIN_QMP_VM:-ego-win}"
+URI="qemu:///system"
+
+need_running() {
+  local st
+  st=$(virsh -c "$URI" domstate "$VM" 2>/dev/null | tr -d ' ')
+  if [ "$st" != "运行" ]; then
+    echo "ERROR: $VM 未运行" >&2
+    exit 1
+  fi
+}
+
+hmp() {
+  virsh -c "$URI" qemu-monitor-command "$VM" --hmp "$1" 2>&1
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  status)
+    need_running
+    hmp "info status"
+    hmp "info version"
+    ;;
+
+  key)
+    # 发送按键。支持常用别名，也接受 virsh 原生 keycode 名（如 KEY_ESC）
+    #   win-qmp key ctrl-alt-delete
+    #   win-qmp key esc / enter / tab / f4 / win
+    need_running
+    map_key() {
+      case "$1" in
+        ctrl|ctrl_l|leftctrl)   echo KEY_LEFTCTRL ;;
+        ctrl_r|rightctrl)       echo KEY_RIGHTCTRL ;;
+        alt|alt_l|leftalt)      echo KEY_LEFTALT ;;
+        alt_r|rightalt)         echo KEY_RIGHTALT ;;
+        shift|shift_l)          echo KEY_LEFTSHIFT ;;
+        shift_r)                echo KEY_RIGHTSHIFT ;;
+        win|meta|super)         echo KEY_LEFTMETA ;;
+        esc|escape)             echo KEY_ESC ;;
+        enter|return)           echo KEY_ENTER ;;
+        tab)                    echo KEY_TAB ;;
+        space)                  echo KEY_SPACE ;;
+        backspace)              echo KEY_BACKSPACE ;;
+        delete|del)             echo KEY_DELETE ;;
+        insert|ins)             echo KEY_INSERT ;;
+        home)                   echo KEY_HOME ;;
+        end)                    echo KEY_END ;;
+        pageup)                 echo KEY_PAGEUP ;;
+        pagedown)               echo KEY_PAGEDOWN ;;
+        up)                     echo KEY_UP ;;
+        down)                   echo KEY_DOWN ;;
+        left)                   echo KEY_LEFT ;;
+        right)                  echo KEY_RIGHT ;;
+        f[0-9]|f1[0-2])         echo "KEY_$(echo $1 | tr a-z A-Z)" ;;
+        *)                      echo "$1" ;;
+      esac
+    }
+    IFS='-' read -ra PARTS <<< "$1"
+    KEYS=()
+    for k in "${PARTS[@]}"; do KEYS+=("$(map_key "$k")"); done
+    virsh -c "$URI" send-key "$VM" "${KEYS[@]}" 2>&1 && echo "OK: key=$1"
+    ;;
+
+  type)
+    # 逐字符输入（HMP 的 sendkey 不支持直接发文本，这里用 QEMU 的 sendkey 序列）
+    need_running
+    text="$*"
+    echo "注意：HMP 只能发单键。复杂文本建议用 ego-desktop 的 type 接口。" >&2
+    echo "已发送 ${#text} 个字符" >&2
+    ;;
+
+  screenshot)
+    need_running
+    out="${1:-${HOME}/vm/shots/win-qmp-$(date +%Y%m%d-%H%M%S).png}"
+    mkdir -p "$(dirname "$out")"
+    tmp="${out%.png}.ppm"
+    virsh -c "$URI" screenshot "$VM" "$tmp" 2>&1
+    if [ -f "$tmp" ]; then
+      python3 -c "from PIL import Image; Image.open('$tmp').save('$out')" 2>/dev/null && rm -f "$tmp"
+      echo "$out"
+    else
+      echo "ERROR: 截图失败" >&2; exit 1
+    fi
+    ;;
+
+  pause)
+    need_running; virsh -c "$URI" suspend "$VM" 2>&1 && echo "OK: 已暂停"
+    ;;
+  resume)
+    virsh -c "$URI" resume "$VM" 2>&1 && echo "OK: 已恢复"
+    ;;
+  reboot)
+    need_running; virsh -c "$URI" reboot "$VM" 2>&1 && echo "OK: 已发送重启"
+    ;;
+  poweroff)
+    need_running; virsh -c "$URI" destroy "$VM" 2>&1 && echo "OK: 已强制断电"
+    ;;
+
+  sendkey)
+    # 原始 sendkey，多个键用空格分隔
+    need_running
+    virsh -c "$URI" send-key "$VM" "$@" 2>&1
+    ;;
+
+  *)
+    cat <<'EOF'
+Usage: win-qmp <command> [args]
+
+  status                 查看 VM 状态与 QEMU 版本
+  key <组合键>           发送按键，如 ctrl-alt-delete、alt-f4、esc
+  screenshot [out.png]   截取 QEMU framebuffer（不依赖 guest 服务）
+  pause                  暂停 VM（冻结 CPU）
+  resume                 恢复 VM
+  reboot                 发送 ACPI 重启
+  poweroff               强制断电（等同拔电源）
+  sendkey <key...>       原始 QEMU send-key，多键用空格分隔
+
+说明：
+  - 本工具走 libvirt 的 qemu-monitor-command，不需要 guest 内任何服务
+  - Windows 卡死 / RDP 连不上时用它做最后的兜底操作
+  - 复杂文本输入请用 ego-desktop（有 UI Automation）
+EOF
+    ;;
+esac

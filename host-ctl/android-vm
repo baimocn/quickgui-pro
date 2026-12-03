@@ -39,7 +39,7 @@ wait_mon() {
 }
 
 # 通过 QEMU 键盘在 Android console（Ctrl+Alt+F1）里执行一段命令
-sendkey() { mon "sendkey $1"; sleep 0.12; }
+sendkey() { mon "sendkey $1"; sleep 0.05; }
 
 console_type() {
   local s="$1" i c
@@ -60,58 +60,91 @@ console_type() {
   sendkey ret
 }
 
-console_cmd() { sendkey alt-f1; sleep 1.5; console_type "$1"; sleep 1; }
+console_cmd() { sendkey alt-f1; sleep 1.0; console_type "$1"; sleep 0.5; }
 
 vm_start() {
   if [ -n "$(qemu_pid)" ]; then echo "android 已在运行 (pid $(qemu_pid))"; return 0; fi
   [ -f "${DISK}" ] || { echo "ERROR: 磁盘不存在: ${DISK}" >&2; exit 1; }
   rm -f "${MON_SOCK}"
   adb disconnect "127.0.0.1:${HOST_ADB_PORT}" >/dev/null 2>&1 || true
+  # 性能参数对齐 ego-win（该机最流畅的 VM）：
+  #   磁盘  = VirtIO + io_uring + iothread + 4 多队列 + cache=none + discard=unmap
+  #   CPU   = host-passthrough + 拓扑匹配物理核（1 插槽 2 核 2 线程 = 4 vCPU）
+  #   内存  = 显式指定 memory-backend-memfd，避免默认匿名内存的 TLB 开销
+  #   RTC   = 本地时间 + slew 漂移修正
   setsid nohup qemu-system-x86_64 \
-    -enable-kvm -m 3072 -smp 2 -cpu host \
-    -drive file="${DISK}",if=virtio,format=qcow2 \
+    -enable-kvm -machine q35,accel=kvm,memory-backend=mem0 \
+    -cpu host,migratable=off,hv-time=on,hv-relaxed=on,hv-vapic=on,hv-spinlocks=0x1fff \
+    -smp 4,sockets=1,cores=2,threads=2 \
+    -m 3072 -overcommit mem-lock=off \
+    -object memory-backend-memfd,id=mem0,size=3072M,share=on \
+    -blockdev "driver=file,filename=${DISK},aio=io_uring,cache.direct=on,node-name=disk-file" \
+    -blockdev "driver=qcow2,file=disk-file,node-name=disk0,discard=unmap" \
+    -device virtio-blk-pci,drive=disk0,iothread=iothread0,num-queues=4,bootindex=1 \
+    -object iothread,id=iothread0 \
     -boot c \
     -display none -vnc "127.0.0.1:${VNC_PORT}" \
     -monitor "unix:${MON_SOCK},server,nowait" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${HOST_ADB_PORT}-:${GUEST_ADB_PORT}" \
     -device e1000,netdev=net0 \
-    -rtc base=localtime \
+    -device virtio-balloon-pci,deflate-on-oom=on,free-page-reporting=on \
+    -rtc base=localtime,driftfix=slew \
     > "${LOG}" 2>&1 < /dev/null &
   disown
   echo "android: 启动中 (vnc 127.0.0.1:${VNC_PORT}, adb 127.0.0.1:${HOST_ADB_PORT})"
   wait_mon
   
-  # 系统冷启动到桌面约 30 秒；期间 adbd 尚未监听，先静默等待
-  echo "  等待 Android 启动..."
-  sleep 30
-  
-  # 关键配置：接口改名 → 策略路由 → netd 网络（Android 框架识别）→ adbd
-  echo "  配置网络与 adb..."
-  # 1) wifi_eth → eth0（EthernetTracker 只认 eth\d）
-  console_cmd "ip link set wifi_eth down; ip link set wifi_eth name eth0; ip link set eth0 up"
-  # 2) IP + 默认路由
-  console_cmd "ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up"
-  console_cmd "ip rule add pref 11000 from all lookup main"
-  console_cmd "ip route add default via 10.0.2.2 dev eth0"
-  # 3) netd 网络 + DNS（否则 Android 框架层无活动网络、域名解析失败）
-  console_cmd "ndc network create 100"
-  console_cmd "ndc network interface add 100 eth0"
-  console_cmd "ndc network route add 100 eth0 0.0.0.0/0 10.0.2.2"
-  console_cmd "ndc resolver setnetdns 100 '' 223.5.5.5 119.29.29.29"
-  console_cmd "ndc network default set 100"
-  # 4) adbd TCP（adbd 起来后，后续用 adb 而非键盘注入，避免大写字母丢失）
-  console_cmd "setprop service.adb.tcp.port ${GUEST_ADB_PORT}"
-  console_cmd "stop adbd"
-  console_cmd "start adbd"
-  sleep 3
+  # ---- 快速路径：persist.adb.tcp.port 若已设置，adbd 开机即监听，无需键盘注入 ----
+  # 先等 adb 自己出现（最多 60 秒），成功就直接走 adb 完成剩余配置
+  echo "  等待 adbd（优先走持久属性）..."
+  for i in $(seq 1 12); do
+    if adb connect "127.0.0.1:${HOST_ADB_PORT}" >/dev/null 2>&1; then
+      sleep 1
+      if adb devices 2>/dev/null | grep -q "${HOST_ADB_PORT}[[:space:]]*device"; then
+        break
+      fi
+    fi
+    sleep 1
+  done
 
-  adb connect "127.0.0.1:${HOST_ADB_PORT}" >/dev/null 2>&1 || true
-  sleep 2
+  if adb devices 2>/dev/null | grep -q "${HOST_ADB_PORT}[[:space:]]*device"; then
+    # ===== 快速路径：adbd 已就绪，全部用 adb 配置（约 3 秒）=====
+    echo "  adbd 已就绪（持久属性生效），用 adb 配置网络..."
+    A() { adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "$@" 2>/dev/null || true; }
+    A "ip link set wifi_eth down; ip link set wifi_eth name eth0; ip link set eth0 up"
+    A "ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up"
+    A "ip rule add pref 11000 from all lookup main"
+    A "ip route add default via 10.0.2.2 dev eth0"
+    A "ndc network create 100"
+    A "ndc network interface add 100 eth0"
+    A "ndc network route add 100 eth0 0.0.0.0/0 10.0.2.2"
+    A "ndc resolver setnetdns 100 '' 223.5.5.5 119.29.29.29"
+    A "ndc network default set 100"
+    A "setprop persist.sys.locale zh-CN"
+    A "setprop persist.sys.language zh"
+    A "setprop persist.sys.country CN"
+  else
+    # ===== 慢速路径：首次启动 / 属性丢失，用 QEMU 键盘注入 =====
+    # 优化：把 14 条命令合并成 3 条，减少键盘注入开销（每条约 2.5 秒）
+    echo "  adbd 未自动监听，走键盘注入配置（首次启动较长）..."
+    sleep 10
+    # 第 1 条：网卡 + IP + 路由（用 ; 串联）
+    console_cmd "ip link set wifi_eth down; ip link set wifi_eth name eth0; ip link set eth0 up; ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up; ip rule add pref 11000 from all lookup main; ip route add default via 10.0.2.2 dev eth0"
+    # 第 2 条：netd 网络 + DNS + adb 端口
+    console_cmd "ndc network create 100; ndc network interface add 100 eth0; ndc network route add 100 eth0 0.0.0.0/0 10.0.2.2; ndc resolver setnetdns 100 '' 223.5.5.5 119.29.29.29; ndc network default set 100; setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555"
+    # 第 3 条：重启 adbd + 中文
+    console_cmd "stop adbd; start adbd; setprop persist.sys.locale zh-CN; setprop persist.sys.language zh; setprop persist.sys.country CN"
+    sleep 3
+    adb connect "127.0.0.1:${HOST_ADB_PORT}" >/dev/null 2>&1 || true
+    sleep 2
+    A() { adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "$@" 2>/dev/null || true; }
+  fi
 
-  # 5) 中文 locale —— 用 adb 设置（QEMU sendkey 注入会丢大写字母）
-  adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "setprop persist.sys.locale zh-CN" >/dev/null 2>&1 || true
-  adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "setprop persist.sys.language zh" >/dev/null 2>&1 || true
-  adb -s "127.0.0.1:${HOST_ADB_PORT}" shell "setprop persist.sys.country CN" >/dev/null 2>&1 || true
+  # 中文 locale 兜底（属性已设过则无副作用）
+  A "setprop persist.sys.locale zh-CN"
+  A "setprop persist.sys.language zh"
+  A "setprop persist.sys.country CN"
+
   if adb devices 2>/dev/null | grep -q "${HOST_ADB_PORT}[[:space:]]*device"; then
     echo "android: 就绪 (adb 127.0.0.1:${HOST_ADB_PORT})"
   else
