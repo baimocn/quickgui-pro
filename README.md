@@ -316,7 +316,7 @@ CPU:  host-passthrough + 拓扑匹配物理核（8 vCPU = 1 插槽 / 4 核 / 2 �
 
 ### 统一控制体系（2026-12-04 新增）
 
-四台虚拟机原本各有一套 CLI，现在补了三个跨后端工具：
+四台虚拟机原本各有一套 CLI，现在补了四个跨后端工具：
 
 #### 1. `vm-bridge` —— 统一 MCP server（18 个工具）
 
@@ -335,14 +335,16 @@ CPU:  host-passthrough + 拓扑匹配物理核（8 vCPU = 1 插槽 / 4 核 / 2 �
 |---|---|
 | `vm_list` | 列出四台及状态 |
 | `vm_start` / `vm_stop` | 启停 |
-| `vm_screenshot` | 截图（返回本地路径） |
-| `vm_shell` | 执行命令（Windows→PowerShell，其他→各自 shell） |
-| `vm_ui_dump` | 导出无障碍树 |
-| `vm_ui_find` / `vm_ui_click` | **元素级查找/点击**（不猜坐标） |
+| `vm_screenshot` | 截图（返回本地路径；自动唤醒屏幕） |
+| `vm_shell` | 执行命令（Windows→PowerShell，macOS→SSH，其他→各自 shell） |
+| `vm_ui_dump` | 导出无障碍树（Windows/macOS 为 agent-desktop snapshot JSON，Android 为 uiautomator XML，OHOS 为 ArkUI JSON） |
+| `vm_ui_find` / `vm_ui_click` | **元素级查找/点击**（不猜坐标；Windows/macOS 走 agent-desktop `@ref`） |
 | `vm_click` / `vm_swipe` / `vm_type` / `vm_key` | 坐标级兜底 |
 | `vm_snapshot_list/create/restore` | 快照 |
 | `vm_batch` | **多台并行执行命令**，返回结构化结果 |
 | `vm_file_push` / `vm_file_pull` | 文件传输 |
+
+> **实现注意**：`vm-bridge` 的子进程必须 `stdin=DEVNULL`——否则 ssh/agent-desktop 会继承 MCP 的 stdin 并吞掉后续 JSON-RPC 请求，表现为 server 静默退出。Windows 在后台无焦点窗口时，agent-desktop 需要显式 `--window-id`（从 `list-windows` 取）才能 snapshot/find。
 
 #### 2. `vm-snapshot` —— 四台统一快照
 
