@@ -59,7 +59,10 @@ VMS = {
         "running_value": None,
         "ctl": BIN / "mac-desktop",
         "shot": [str(BIN / "mac-vm-ctl"), "screenshot"],
-        "shell_prefix": [str(BIN / "mac-desktop"), "run"],
+        # agent-desktop 没有 shell 子命令；直接走 SSH 在 guest 内执行
+        "shell_prefix": ["ssh", "-i", str(HOME / ".ssh" / "id_ego"), "-p", "22",
+                          "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                          "baimo@192.168.122.157"],
     },
     "android": {
         "backend": "qemu",
@@ -87,11 +90,17 @@ VMS = {
 
 
 def run(cmd, timeout=60, input_text=None):
-    """执行命令，返回 (ok, stdout, stderr)。"""
+    """执行命令，返回 (ok, stdout, stderr)。
+
+    子进程必须显式禁掉 stdin：MCP 的 stdin 是协议流，ssh/agent-desktop 之类的
+    子进程若继承它，会把后续 JSON-RPC 消息读走，表现为 server 静默退出。
+    """
     try:
         p = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
-            input=input_text, env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")},
+            input=input_text,
+            stdin=subprocess.DEVNULL if input_text is None else None,
+            env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")},
         )
         return p.returncode == 0, p.stdout.strip(), p.stderr.strip()
     except subprocess.TimeoutExpired:
@@ -254,16 +263,21 @@ def tool_vm_screenshot(args):
         return f"ERROR: {name} 未运行"
     path = args.get("path") or str(SHOT_DIR / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.png")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    cfg = VMS[name]
     if name == "windows":
-        # ego-desktop 的截图接口
-        ok, out, err = run([str(BIN / "ego-desktop"), "screenshot", path], timeout=60)
-    elif cfg["shot"]:
-        cmd = list(cfg["shot"]) + ([path] if name != "macos" else [path])
-        ok, out, err = run(cmd, timeout=60)
-        # mac-vm-ctl screenshot <path>
-        if name == "macos":
-            ok, out, err = run([str(BIN / "mac-vm-ctl"), "screenshot", path], timeout=60)
+        # agent-desktop 的 screenshot 落在 guest 侧的 /tmp，宿主机拿不到；
+        # 走 QEMU framebuffer（win-qmp）直接写宿主机文件。
+        run([str(BIN / "win-qmp"), "key", "shift"], timeout=15)
+        time.sleep(0.5)
+        ok, out, err = run([str(BIN / "win-qmp"), "screenshot", path], timeout=60)
+    elif name == "macos":
+        ok, out, err = run([str(BIN / "mac-vm-ctl"), "screenshot", path], timeout=60)
+    elif name == "android":
+        run([str(BIN / "android-ctl"), "shell", "input keyevent KEYCODE_WAKEUP"], timeout=15)
+        ok, out, err = run([str(BIN / "android-ctl"), "screenshot", path], timeout=60)
+    elif name == "openharmony":
+        run([str(BIN / "ohos-ctl"), "wakeup"], timeout=15)
+        time.sleep(0.5)
+        ok, out, err = run([str(BIN / "ohos-ctl"), "screenshot", path], timeout=60)
     else:
         return f"ERROR: {name} 不支持截图"
     if ok and Path(path).exists():
@@ -280,20 +294,66 @@ def tool_vm_shell(args):
     return out if ok else f"FAIL: {err or out}"
 
 
+def win_window_id():
+    """取 Windows 可见窗口 ID。agent-desktop 的 snapshot/find 默认要前台窗口，
+    但显式 --window-id 可以绕过焦点要求（VM 在后台时也能工作）。"""
+    ok, out, _ = run([str(BIN / "ego-desktop"), "list-windows"], timeout=20)
+    if ok:
+        try:
+            for w in json.loads(out).get("data", []):
+                if w.get("visible"):
+                    return w.get("id")
+        except Exception:
+            pass
+    return None
+
+
+def ad_find(tool: str, sel: str, window_id=None):
+    """在 agent-desktop（Windows/macOS）里按名称精确匹配，失败再模糊匹配。"""
+    base = [tool, "find"] + (["--window-id", window_id] if window_id else [])
+    for flag in ("--name", "--text"):
+        ok, out, err = run(base + [flag, sel], timeout=90)
+        if not ok:
+            continue
+        try:
+            if (json.loads(out).get("data") or {}).get("matches"):
+                return True, out, ""
+        except Exception:
+            pass
+    return ok, out, err
+
+
 def tool_vm_ui_dump(args):
     name = args["vm"]
     if not vm_running(name):
         return f"ERROR: {name} 未运行"
-    path = args.get("path") or str(SHOT_DIR / f"{name}-ui-{time.strftime('%Y%m%d-%H%M%S')}.xml")
+    path = args.get("path") or str(SHOT_DIR / f"{name}-ui-{time.strftime('%Y%m%d-%H%M%S')}.json")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     if name == "android":
+        # 锁屏时 uiautomator 会返回 "null root node"，先点亮并解锁
+        run([str(BIN / "android-ctl"), "shell", "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard"], timeout=20)
         ok, out, err = run([str(BIN / "android-ctl"), "dump", path], timeout=60)
+        if ok and Path(path).exists() and "null root node" in Path(path).read_text(errors="replace"):
+            return "FAIL: Android UI 树为空（设备可能仍锁屏）"
     elif name == "openharmony":
+        run([str(BIN / "ohos-ctl"), "wakeup"], timeout=15)
         ok, out, err = run([str(BIN / "ohos-ctl"), "dump", path], timeout=60)
-    elif name == "windows":
-        ok, out, err = run([str(BIN / "ego-desktop"), "dump", path], timeout=60)
-    elif name == "macos":
-        ok, out, err = run([str(BIN / "mac-desktop"), "dump", path], timeout=60)
+    elif name in ("windows", "macos"):
+        # agent-desktop 用的是 snapshot（JSON 树 + @ref），不是 dump/XML。
+        # Windows 在后台时无前台窗口，须显式 --window-id。
+        tool = str(BIN / ("ego-desktop" if name == "windows" else "mac-desktop"))
+        cmd_dump = [tool, "snapshot", "--interactive-only", "--compact"]
+        wid = win_window_id() if name == "windows" else None
+        if wid:
+            cmd_dump += ["--window-id", wid]
+        if args.get("app"):
+            cmd_dump += ["--app", args["app"]]
+        ok, out, err = run(cmd_dump, timeout=90)
+        if ok and out.strip():
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(out)
+        else:
+            return f"FAIL: {err or out}"
     else:
         return f"ERROR: {name} 不支持 UI dump"
     return f"OK: {path}" if ok else f"FAIL: {err or out}"
@@ -306,8 +366,13 @@ def tool_vm_ui_find(args):
         ok, out, err = run([str(BIN / "android-ctl"), "element", "find", sel], timeout=60)
     elif name == "openharmony":
         ok, out, err = run([str(BIN / "ohos-ctl"), "find", sel], timeout=60)
+    elif name in ("windows", "macos"):
+        # agent-desktop 的选择器是 --text/--role/--name 等选项，不是位置参数。
+        tool = str(BIN / ("ego-desktop" if name == "windows" else "mac-desktop"))
+        wid = win_window_id() if name == "windows" else None
+        ok, out, err = ad_find(tool, sel, wid)
     else:
-        ok, out, err = run([str(BIN / "ego-desktop" if name == "windows" else "mac-desktop"), "find", sel], timeout=60)
+        return f"ERROR: {name} 不支持元素查找"
     return out if ok else f"FAIL: {err or out}"
 
 
@@ -318,8 +383,25 @@ def tool_vm_ui_click(args):
         ok, out, err = run([str(BIN / "android-ctl"), "element", "click", sel], timeout=60)
     elif name == "openharmony":
         ok, out, err = run([str(BIN / "ohos-ctl"), "click-element", sel], timeout=60)
+    elif name in ("windows", "macos"):
+        # agent-desktop 的 click 只接受 snapshot 里的 @ref。
+        # 先 find（按 name 再按 text）拿到 ref_id，再 click 它。
+        tool = str(BIN / ("ego-desktop" if name == "windows" else "mac-desktop"))
+        wid = win_window_id() if name == "windows" else None
+        ok, out, err = ad_find(tool, sel, wid)
+        ref = None
+        if ok:
+            try:
+                matches = (json.loads(out).get("data") or {}).get("matches") or []
+                ref = next((m.get("ref_id") for m in matches if m.get("ref_id")), None)
+            except Exception:
+                pass
+        if not ref:
+            return f"FAIL: 未找到可点击元素: {sel}"
+        ok2, out2, err2 = run([tool, "click", ref], timeout=60)
+        return f"OK: clicked {ref}" if ok2 else f"FAIL: {err2 or out2}"
     else:
-        ok, out, err = run([str(BIN / "ego-desktop" if name == "windows" else "mac-desktop"), "click", sel], timeout=60)
+        return f"ERROR: {name} 不支持元素点击"
     return out if ok else f"FAIL: {err or out}"
 
 

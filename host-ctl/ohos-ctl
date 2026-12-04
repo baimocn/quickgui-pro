@@ -27,7 +27,7 @@ case "${cmd}" in
     "${HDC}" -t "${TARGET}" shell "$*"
     ;;
   screenshot)
-    out="${1:-${HOME}/vm/shots/ohos-latest.jpeg}"
+    out="${1:-/home/baimo/vm/shots/ohos-latest.jpeg}"
     mkdir -p "$(dirname "${out}")"
     ensure_conn
     "${HDC}" -t "${TARGET}" shell "snapshot_display -f /data/local/tmp/_ohos_shot.jpeg" >/dev/null
@@ -35,7 +35,7 @@ case "${cmd}" in
     echo "${out}"
     ;;
   dump)
-    out="${1:-${HOME}/vm/shots/ohos-layout.json}"
+    out="${1:-/home/baimo/vm/shots/ohos-layout.json}"
     mkdir -p "$(dirname "${out}")"
     ensure_conn
     "${HDC}" -t "${TARGET}" shell "uitest dumpLayout -p /data/local/tmp/_ohos_layout.json" >/dev/null
@@ -74,6 +74,51 @@ case "${cmd}" in
     ensure_conn
     "${HDC}" -t "${TARGET}" install "$1"
     ;;
+  find)
+    # 按文本/描述查找控件，输出 JSON（与 android-ctl element find 对齐）
+    sel="${1:-}"
+    [ -n "$sel" ] || { echo "用法: ohos-ctl find <文本>" >&2; exit 2; }
+    ensure_conn
+    tmp="$(mktemp /tmp/_ohos_find.XXXXXX.json)"
+    "${HDC}" -t "${TARGET}" shell "uitest dumpLayout -p /data/local/tmp/_ohos_layout.json" >/dev/null
+    "${HDC}" -t "${TARGET}" file recv /data/local/tmp/_ohos_layout.json "$tmp" >/dev/null
+    python3 - "$tmp" "$sel" <<'PY'
+import json, re, sys
+path, sel = sys.argv[1], sys.argv[2]
+root = json.load(open(path, encoding="utf-8"))
+hits = []
+def walk(n):
+    a = n.get("attributes", {})
+    text = a.get("text", "") or ""
+    desc = a.get("description", "") or ""
+    aid = a.get("accessibilityId", "") or ""
+    if sel.lower() in text.lower() or sel.lower() in desc.lower() or sel.lower() in aid.lower():
+        b = a.get("bounds", "")
+        m = re.match(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", b or "")
+        rec = {"text": text, "description": desc, "accessibilityId": aid,
+               "type": a.get("type", ""), "clickable": a.get("clickable", ""), "bounds": b}
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            rec["center"] = [(x1+x2)//2, (y1+y2)//2]
+        hits.append(rec)
+    for c in n.get("children", []):
+        walk(c)
+walk(root)
+print(json.dumps({"found": bool(hits), "count": len(hits), "matches": hits}, ensure_ascii=False, indent=2))
+PY
+    rm -f "$tmp"
+    ;;
+  click-element)
+    # 按文本找到控件并点击其中心
+    sel="${1:-}"
+    [ -n "$sel" ] || { echo "用法: ohos-ctl click-element <文本>" >&2; exit 2; }
+    out="$(OHOS_HDC_TARGET="$TARGET" "$0" find "$sel")"
+    xy="$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d["matches"][0]["center"] if d["matches"] else None; print(f"{m[0]} {m[1]}" if m else "")')"
+    if [ -z "$xy" ]; then echo "未找到元素: $sel" >&2; exit 1; fi
+    ensure_conn
+    "${HDC}" -t "${TARGET}" shell "uitest uiInput click $xy"
+    echo "clicked: $sel @ $xy"
+    ;;
   *)
     cat <<EOF
 Usage: ohos-ctl <command> [args...]
@@ -81,6 +126,8 @@ Usage: ohos-ctl <command> [args...]
   shell <cmd>                    Run shell command as root in OpenHarmony
   screenshot [out.jpeg]          Capture display via snapshot_display
   dump [out.json]                Dump ArkUI accessibility layout tree
+  find <text>                    按文本查找控件（JSON 输出，含中心坐标）
+  click-element <text>           按文本查找并点击控件中心
   wakeup                         Wake up screen
   click <x> <y>                  Tap screen coordinate
   swipe <x1> <y1> <x2> <y2> [ms] Swipe gesture
