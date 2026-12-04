@@ -118,8 +118,13 @@ def vm_running(name):
         ok, out, _ = run(["pgrep", "-f", r"^qemu-system-x86_64 .*android\.qcow2"], timeout=5)
         return ok and out.strip() != ""
     if name == "openharmony":
-        ok, out, _ = run(["pgrep", "-f", "qemu-system.*openharmony"], timeout=5)
-        return ok and out.strip() != ""
+        # QEMU 进程名是 "Oniro Emulator"，且命令行只有 -netdev ... 55555，不含 "openharmony" 字样。
+        ok, out, _ = run(["ps", "-eo", "comm=,args="], timeout=5)
+        for line in out.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].startswith("qemu-system") and ":55555" in parts[1]:
+                return True
+        return False
     return False
 
 
@@ -196,6 +201,12 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "vm": {"type": "string", "enum": list(VMS)},
          "name": {"type": "string"}}, "required": ["vm", "name"]}},
+    {"name": "vm_batch", "description": "在多个运行中的虚拟机上并行执行命令，返回结构化结果",
+     "inputSchema": {"type": "object", "properties": {
+         "command": {"type": "string", "description": "要执行的命令"},
+         "vms": {"type": "string", "description": "逗号分隔的 VM 列表，省略=全部"},
+         "timeout_s": {"type": "integer", "default": 60}},
+         "required": ["command"]}},
     {"name": "vm_file_push", "description": "把本地文件推入虚拟机",
      "inputSchema": {"type": "object", "properties": {
          "vm": {"type": "string", "enum": list(VMS)},
@@ -369,6 +380,15 @@ def tool_snapshot(args, action):
     return out if ok else f"FAIL: {err or out}"
 
 
+def tool_vm_batch(args):
+    cmd = [str(BIN / "vm-batch"), "run", args["command"]]
+    if args.get("vms"):
+        cmd += ["--vms", args["vms"]]
+    cmd += ["--timeout", str(args.get("timeout_s", 60))]
+    ok, out, err = run(cmd, timeout=args.get("timeout_s", 60) + 30)
+    return out if ok else f"FAIL: {err or out}"
+
+
 def tool_vm_file_push(args):
     name = args["vm"]
     if name == "android":
@@ -407,6 +427,7 @@ HANDLERS = {
     "vm_snapshot_list": lambda a: tool_snapshot(a, "list"),
     "vm_snapshot_create": lambda a: tool_snapshot(a, "create"),
     "vm_snapshot_restore": lambda a: tool_snapshot(a, "restore"),
+    "vm_batch": tool_vm_batch,
     "vm_file_push": tool_vm_file_push,
     "vm_file_pull": tool_vm_file_pull,
 }

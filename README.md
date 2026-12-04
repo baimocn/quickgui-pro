@@ -318,7 +318,7 @@ CPU:  host-passthrough + 拓扑匹配物理核（8 vCPU = 1 插槽 / 4 核 / 2 �
 
 四台虚拟机原本各有一套 CLI，现在补了三个跨后端工具：
 
-#### 1. `vm-bridge` —— 统一 MCP server（17 个工具）
+#### 1. `vm-bridge` —— 统一 MCP server（18 个工具）
 
 给 AI Agent 用的标准 MCP 协议封装，一次接入四台通用：
 
@@ -341,6 +341,7 @@ CPU:  host-passthrough + 拓扑匹配物理核（8 vCPU = 1 插槽 / 4 核 / 2 �
 | `vm_ui_find` / `vm_ui_click` | **元素级查找/点击**（不猜坐标） |
 | `vm_click` / `vm_swipe` / `vm_type` / `vm_key` | 坐标级兜底 |
 | `vm_snapshot_list/create/restore` | 快照 |
+| `vm_batch` | **多台并行执行命令**，返回结构化结果 |
 | `vm_file_push` / `vm_file_pull` | 文件传输 |
 
 #### 2. `vm-snapshot` —— 四台统一快照
@@ -368,6 +369,45 @@ win-qmp poweroff                   # 强制断电（等同拔电源）
 ```
 
 走 libvirt 的 `qemu-monitor-command`，不需要 guest 内任何服务。**这是最后一道兜底**。
+
+#### 4. `vm-clip` —— 跨虚拟机剪贴板
+
+```bash
+vm-clip get android                  # 读取剪贴板
+vm-clip set android "要粘贴的文字"     # 写入剪贴板
+vm-clip copy windows android         # 从 Windows 复制到 Android
+vm-clip matrix                       # 查看各台能力
+```
+
+| 虚拟机 | 实现 | 能力 |
+|---|---|---|
+| Windows | PowerShell `Get/Set-Clipboard` | ✅ 读写 |
+| macOS | `pbcopy` / `pbpaste`（SSH） | ✅ 读写 |
+| Android | uiautomator2 写 / IClipboard 读 | ⚠️ **写可以，读受系统限制**（Android 10+ active-owner 校验） |
+| OpenHarmony | `/data/local/tmp` 文件中转 | ⚠️ 无系统剪贴板 API |
+
+#### 5. `vm-batch` —— 批量并行编排
+
+```bash
+vm-batch status                        # 四台状态
+vm-batch info                          # 平台自适应系统信息（Windows 走 PowerShell，Linux/macOS 走 uname）
+vm-batch run "uname -a"                # 所有运行中的 VM 并行执行
+vm-batch run "df -h" --vms android,openharmony --json
+vm-batch screenshot                    # 并行截图到 ~/vm/shots/batch-*（会先自动唤醒屏幕）
+```
+
+实测：四台并行 `vm-batch info` 全部返回各自平台信息（Windows 11 26300 / macOS 26.7.3 / Android 9 / OpenHarmony 7.0.0.39）；四台并行截图均出有效画面，互不阻塞。截图前自动唤醒（Windows 发 shift、Android 发 KEYCODE_WAKEUP、OHOS 调 power-shell wakeup），避免锁屏黑图。
+
+### 图形通道现状（重要）
+
+| 虚拟机 | 图形通道 | 实时交互 | 说明 |
+|---|---|---|---|
+| **Windows** | FreeRDP（`ego-workspace`） | ✅ 完整 | AVC444 硬件加速 + 剪贴板 + 音频 |
+| **macOS** | SDL 窗口 + **QMP**（`mac-vm-ctl`） | ✅ 完整 | QMP 支持绝对坐标/按键/截图，guest 卡死也能操作 |
+| **Android** | **scrcpy 5.0.1** | ✅ 完整 | 实时画面 + 鼠标键盘直控 + 录屏 |
+| **OpenHarmony** | hdc 截图轮询（GTK 窗口） | ⚠️ **无实时流** | `-vga none` + virtio-gpu 导致 VNC 黑屏（已实测确认），只能截图轮询 |
+
+> **OpenHarmony VNC 为什么不行**：`run.sh` 用 `-vga none -device virtio-gpu-pci` + `-display vnc=0.0.0.0:7`，QEMU 的 VNC 服务绑定在 VGA 设备上，而 VirtIO-GPU 不输出到 VNC framebuffer。实测 VNC 截图恒为全黑（834 字节），hdc 截图正常。除非改 run.sh 加 `-vga std`（会失去 virtio-gpu 加速），否则无解。
 
 ### 常见问题
 

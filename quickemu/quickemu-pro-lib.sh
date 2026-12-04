@@ -260,7 +260,8 @@ _qe_pro_find_ohos_pid() {
   local p=""
   p=$(ss -tlnp 2>/dev/null | grep ":${hdc_port} " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1 || true)
   if [ -z "$p" ]; then
-    p=$(ps -eo pid=,args= | awk -v port=":${hdc_port}" '/qemu-system/ && ($0 ~ port || $0 ~ /Oniro Emulator/) {print $1; exit}')
+    # 只认 comm 字段是 qemu-system* 的进程，避免把 ps/awk/shell 自己的命令行匹配进来
+    p=$(ps -eo pid=,comm=,args= | awk -v port=":${hdc_port}" '$2 ~ /^qemu-system/ && $0 ~ port {print $1; exit}')
   fi
   echo "$p"
 }

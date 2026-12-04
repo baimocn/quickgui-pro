@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# vm-batch — 跨虚拟机批量并行执行
+#
+# 设计原则：
+#   1. 并行执行（每台一个子进程），不互相阻塞
+#   2. 只对【运行中】的虚拟机执行（关机的跳过，除非 --start）
+#   3. 结构化结果汇总（成功/失败/耗时）
+#
+# 用法：
+#   vm-batch run <command> [--vms a,b,c] [--timeout 60] [--json]
+#   vm-batch screenshot [--vms ...] [--outdir DIR]
+#   vm-batch status [--json]
+#
+# 示例：
+#   vm-batch run "uname -a"                       # 所有运行中的 VM
+#   vm-batch run "uptime" --vms android,openharmony
+#   vm-batch screenshot --outdir ~/vm/shots/batch
+#   vm-batch status
+
+export ANDROID_PORT="${ANDROID_ADB_PORT:-15555}"
+export BIN="${HOME}/.local/bin"
+TIMEOUT_DEFAULT=60
+
+ALL_VMS=(windows macos android openharmony)
+
+vm_running() {
+  case "$1" in
+    windows)   virsh -c qemu:///system domstate ego-win 2>/dev/null | grep -q 运行 ;;
+    macos)     PATH="$HOME/.cargo/bin:$PATH" reims-ctl list 2>/dev/null | grep -q "^mac .*running" ;;
+    android)   pgrep -f "^qemu-system-x86_64 .*android\.qcow2" >/dev/null 2>&1 ;;
+    openharmony) ps -eo comm=,args= | awk '$1 ~ /^qemu-system/ && /55555/ {found=1} END {exit !found}' ;;
+    *) return 1 ;;
+  esac
+}
+
+vm_shell() {
+  local vm="$1" cmd="$2"
+  case "$vm" in
+    android)
+      adb -s "127.0.0.1:${ANDROID_PORT}" shell "$cmd" 2>&1 ;;
+    openharmony)
+      timeout 15 "$BIN/ohos-ctl" shell "$cmd" 2>&1 ;;
+    windows)
+      ego-desktop ps "$cmd" 2>&1 ;;
+    macos)
+      ssh -i "$HOME/.ssh/id_ego" -p 22 -o BatchMode=yes -o ConnectTimeout=5 \
+        baimo@192.168.122.157 "$cmd" 2>&1 ;;
+  esac
+}
+
+vm_screenshot() {
+  local vm="$1" out="$2"
+  case "$vm" in
+    android)
+      # Android 熄屏时 screencap 仍是黑图，先点亮
+      adb -s "127.0.0.1:${ANDROID_PORT}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+      "$BIN/android-ctl" screenshot "$out" 2>&1 ;;
+    openharmony)
+      # OHOS 熄屏后 snapshot_display 返回黑图，先唤醒
+      timeout 10 "$BIN/ohos-ctl" wakeup >/dev/null 2>&1 || true
+      sleep 1
+      "$BIN/ohos-ctl" screenshot "$out" 2>&1 ;;
+    windows)
+      # Windows 锁屏/休眠时 QEMU framebuffer 全黑，先发一个无害按键唤醒
+      "$BIN/win-qmp" key shift >/dev/null 2>&1 || true
+      sleep 1
+      "$BIN/win-qmp" screenshot "$out" 2>&1 ;;
+    macos)        "$BIN/mac-vm-ctl" screenshot "$out" 2>&1 ;;
+  esac
+}
+
+# 平台自适应系统信息：不用 uname 一刀切（Windows 里没有 uname）
+vm_info() {
+  local vm="$1"
+  case "$vm" in
+    android)
+      adb -s "127.0.0.1:${ANDROID_PORT}" shell \
+        'echo "OS: Android $(getprop ro.build.version.release) ($(getprop ro.build.version.sdk))"; echo "Kernel: $(uname -r)"; echo "Device: $(getprop ro.product.model)"' 2>&1 ;;
+    openharmony)
+      timeout 20 "$BIN/ohos-ctl" shell \
+        'echo "OS: $(param get const.ohos.fullname)"; echo "Kernel: $(uname -r)"; echo "Device: $(param get const.product.model)"' 2>&1 ;;
+    windows)
+      ego-desktop ps 'Write-Output "OS: $((Get-CimInstance Win32_OperatingSystem).Caption) $([System.Environment]::OSVersion.Version)"; Write-Output "Host: $env:COMPUTERNAME"; Write-Output "Arch: $env:PROCESSOR_ARCHITECTURE"' 2>&1 ;;
+    macos)
+      ssh -i "$HOME/.ssh/id_ego" -p 22 -o BatchMode=yes -o ConnectTimeout=5 baimo@192.168.122.157 \
+        'echo "OS: $(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion))"; echo "Kernel: $(uname -r)"; echo "Host: $(hostname)"' 2>&1 ;;
+  esac
+}
+
+parse_vms() {
+  local spec="$1"
+  if [ -z "$spec" ]; then
+    echo "${ALL_VMS[@]}"
+  else
+    echo "$spec" | tr ',' ' '
+  fi
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  status)
+    json=false; [ "${1:-}" = "--json" ] && json=true
+    if $json; then
+      first=true; echo -n '{"vms":['
+      for vm in "${ALL_VMS[@]}"; do
+        [ "$first" = false ] && echo -n ','
+        first=false
+        if vm_running "$vm"; then st=running; else st=stopped; fi
+        echo -n "{\"vm\":\"$vm\",\"state\":\"$st\"}"
+      done
+      echo ']}'
+    else
+      printf "%-13s %s\n" "VM" "状态"
+      for vm in "${ALL_VMS[@]}"; do
+        if vm_running "$vm"; then
+          printf "%-13s %s\n" "$vm" "运行中"
+        else
+          printf "%-13s %s\n" "$vm" "已关机"
+        fi
+      done
+    fi
+    ;;
+
+  run)
+    command="${1:?用法: vm-batch run <command> [--vms a,b] [--timeout N]}"
+    shift || true
+    vms_spec=""; timeout_s="$TIMEOUT_DEFAULT"; json=false
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --vms) vms_spec="$2"; shift 2 ;;
+        --timeout) timeout_s="$2"; shift 2 ;;
+        --json) json=true; shift ;;
+        *) shift ;;
+      esac
+    done
+    targets=$(parse_vms "$vms_spec")
+    tmpdir=$(mktemp -d)
+    pids=()
+    echo "并行执行: $command"
+    echo "----------------------------------------"
+    for vm in $targets; do
+      if ! vm_running "$vm"; then
+        echo "SKIP" > "$tmpdir/$vm"
+        continue
+      fi
+      ( start=$(date +%s%N)
+        out=$(timeout "$timeout_s" bash -c "$(declare -f vm_shell); vm_shell '$vm' \"\$1\"" _ "$command" 2>&1) || true
+        end=$(date +%s%N)
+        elapsed=$(( (end - start) / 1000000 ))
+        printf '%s\n' "$out" > "$tmpdir/$vm.out"
+        echo "$elapsed" > "$tmpdir/$vm.ms"
+      ) &
+      pids+=($!)
+    done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+
+    if $json; then
+      echo -n '{"results":['
+      first=true
+      for vm in $targets; do
+        if [ -f "$tmpdir/$vm" ]; then
+          [ "$first" = false ] && echo -n ','
+          first=false
+          echo -n "{\"vm\":\"$vm\",\"status\":\"skipped\"}"
+        else
+          [ "$first" = false ] && echo -n ','
+          first=false
+          ms=$(cat "$tmpdir/$vm.ms" 2>/dev/null || echo 0)
+          out=$(python3 -c "import json,sys; print(json.dumps(open('$tmpdir/$vm.out',encoding='utf-8',errors='replace').read()))")
+          echo -n "{\"vm\":\"$vm\",\"status\":\"ok\",\"ms\":$ms,\"output\":$out}"
+        fi
+      done
+      echo ']}'
+    else
+      for vm in $targets; do
+        if [ -f "$tmpdir/$vm" ]; then
+          printf "\n[%s] 跳过（未运行）\n" "$vm"
+        else
+          ms=$(cat "$tmpdir/$vm.ms" 2>/dev/null || echo 0)
+          printf "\n[%s] %sms\n" "$vm" "$ms"
+          sed 's/^/  /' "$tmpdir/$vm.out" | head -30
+        fi
+      done
+    fi
+    rm -rf "$tmpdir"
+    ;;
+
+  screenshot)
+    outdir="${HOME}/vm/shots/batch-$(date +%Y%m%d-%H%M%S)"
+    vms_spec=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --vms) vms_spec="$2"; shift 2 ;;
+        --outdir) outdir="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    mkdir -p "$outdir"
+    targets=$(parse_vms "$vms_spec")
+    pids=()
+    echo "并行截图 → $outdir"
+    for vm in $targets; do
+      if ! vm_running "$vm"; then echo "跳过 $vm（未运行）"; continue; fi
+      ( out="$outdir/$vm.png"
+        vm_screenshot "$vm" "$out" >/dev/null 2>&1 || true
+        [ -f "$out" ] && echo "  ✓ $vm → $out" || echo "  ✗ $vm 截图失败"
+      ) &
+      pids+=($!)
+    done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    echo "完成：$outdir"
+    ;;
+
+  info)
+    vms_spec=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --vms) vms_spec="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    targets=$(parse_vms "$vms_spec")
+    tmpdir=$(mktemp -d)
+    pids=()
+    echo "四台系统信息（并行）"
+    echo "----------------------------------------"
+    for vm in $targets; do
+      if ! vm_running "$vm"; then
+        echo "SKIP" > "$tmpdir/$vm"
+        continue
+      fi
+      ( timeout 25 bash -c "$(declare -f vm_info); vm_info '$vm'" > "$tmpdir/$vm.out" 2>&1 || true ) &
+      pids+=($!)
+    done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    for vm in $targets; do
+      if [ -f "$tmpdir/$vm" ]; then
+        printf "\n[%s] 跳过（未运行）\n" "$vm"
+      else
+        printf "\n[%s]\n" "$vm"
+        sed 's/^/  /' "$tmpdir/$vm.out"
+      fi
+    done
+    rm -rf "$tmpdir"
+    ;;
+
+  *)
+    cat <<'EOF'
+Usage: vm-batch <command> [args]
+
+  run <command> [--vms a,b] [--timeout N] [--json]
+      在所有运行中的虚拟机里并行执行命令
+  info [--vms a,b]
+      平台自适应的系统信息（OS/内核/设备名），替代裸 uname
+  screenshot [--vms a,b] [--outdir DIR]
+      并行截图，默认存 ~/vm/shots/batch-<时间戳>/
+  status [--json]
+      查看四台状态
+
+示例：
+  vm-batch info
+  vm-batch run "uptime"
+  vm-batch run "df -h" --vms android,openharmony --json
+  vm-batch screenshot
+  vm-batch status
+EOF
+    ;;
+esac

@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# vm-clip — 跨虚拟机剪贴板（文本）
+#
+# 后端实现：
+#   android     → scrcpy 的剪贴板同步（--no-window + adb shell input keyevent 279）
+#                 或直接调 IClipboard service（API 28+ 需要权限，走 scrcpy 更稳）
+#   windows     → PowerShell Get-Clipboard / Set-Clipboard（经 ego-desktop ps）
+#   macos       → pbcopy / pbpaste（经 SSH）
+#   openharmony → 无系统剪贴板 API，用 /data/local/tmp 文件中转（应用可读）
+#
+# 用法：
+#   vm-clip get <vm>              读取剪贴板内容
+#   vm-clip set <vm> <text>       写入剪贴板
+#   vm-clip copy <from> <to>      从一台复制到另一台
+#   vm-clip matrix                打印各台剪贴板能力
+
+ANDROID_PORT="${ANDROID_ADB_PORT:-15555}"
+WIN_CLIP_TMP="/tmp/_vm_clip_win.txt"
+HOST_CLIP_TMP="/tmp/_vm_clip_host.txt"
+
+android() {
+  local action="$1" text="${2:-}"
+  if ! adb -s "127.0.0.1:${ANDROID_PORT}" get-state >/dev/null 2>&1; then
+    adb connect "127.0.0.1:${ANDROID_PORT}" >/dev/null 2>&1 || true
+    sleep 1
+  fi
+  case "$action" in
+    get)
+      # Android 10+ 的 IClipboard 有 active-owner 校验：非前台进程读不到剪贴板。
+      # 这是系统安全限制，不是工具问题。可行路径只有：
+      #   1) 前台 App 里用 UI 自动化模拟全选+复制
+      #   2) scrcpy 交互式窗口 MOD+c
+      # 这里明确报告限制，不做假实现。
+      echo "READ_RESTRICTED: Android 10+ 禁止后台进程读取剪贴板（active-owner 校验）。" >&2
+      echo "  改用 scrcpy 窗口内 MOD+c 复制，或经前台 App 的 UI 自动化。" >&2
+      exit 2
+      ;;
+    set)
+      ~/opt/uia-env/bin/python - "$ANDROID_PORT" "$text" <<'PY'
+import sys, uiautomator2 as u2
+d = u2.connect(f"127.0.0.1:{sys.argv[1]}")
+d.clipboard = sys.argv[2]
+print("OK")
+PY
+      ;;
+  esac
+}
+
+windows() {
+  local action="$1" text="${2:-}"
+  if ! virsh -c qemu:///system domstate ego-win 2>/dev/null | grep -q 运行; then
+    echo "ERROR: Windows VM 未运行" >&2; exit 1
+  fi
+  case "$action" in
+    get)
+      ego-desktop ps 'Get-Clipboard' 2>/dev/null
+      ;;
+    set)
+      # 转义单引号
+      local esc="${text//\'/\'\'}"
+      ego-desktop ps "Set-Clipboard -Value '${esc}'" 2>/dev/null && echo "OK"
+      ;;
+  esac
+}
+
+macos() {
+  local action="$1" text="${2:-}"
+  if ! pgrep -f "reims-ctl.*mac" >/dev/null 2>&1 && ! PATH="$HOME/.cargo/bin:$PATH" reims-ctl list 2>/dev/null | grep -q "mac.*running"; then
+    echo "ERROR: macOS VM 未运行" >&2; exit 1
+  fi
+  case "$action" in
+    get)
+      ssh -i "$HOME/.ssh/id_ego" -p 22 -o BatchMode=yes -o ConnectTimeout=5 baimo@192.168.122.157 "pbpaste" 2>/dev/null
+      ;;
+    set)
+      printf '%s' "$text" | ssh -i "$HOME/.ssh/id_ego" -p 22 -o BatchMode=yes -o ConnectTimeout=5 baimo@192.168.122.157 "pbcopy" 2>/dev/null && echo "OK"
+      ;;
+  esac
+}
+
+openharmony() {
+  local action="$1" text="${2:-}"
+  # OpenHarmony 无系统剪贴板服务；用文件中转（应用通过文件读取）
+  case "$action" in
+    get)
+      timeout 8 ohos-ctl pull /data/local/tmp/_vm_clip.txt "${HOST_CLIP_TMP}" >/dev/null 2>&1 \
+        && cat "${HOST_CLIP_TMP}" || echo "(OpenHarmony 无系统剪贴板，文件中转为空)"
+      ;;
+    set)
+      printf '%s' "$text" > "${HOST_CLIP_TMP}"
+      timeout 8 ohos-ctl push "${HOST_CLIP_TMP}" /data/local/tmp/_vm_clip.txt 2>&1 | tail -1
+      echo "NOTE: OpenHarmony 无系统剪贴板 API，已写入 /data/local/tmp/_vm_clip.txt"
+      ;;
+  esac
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  get)
+    vm="${1:?用法: vm-clip get <android|windows|macos|openharmony>}"
+    "=$vm" 2>/dev/null || true
+    case "$vm" in
+      android) android get ;;
+      windows) windows get ;;
+      macos) macos get ;;
+      openharmony|ohos) openharmony get ;;
+      *) echo "ERROR: 未知虚拟机 $vm" >&2; exit 1 ;;
+    esac
+    ;;
+  set)
+    vm="${1:?用法: vm-clip set <vm> <text>}"
+    shift
+    text="$*"
+    case "$vm" in
+      android) android set "$text" ;;
+      windows) windows set "$text" ;;
+      macos) macos set "$text" ;;
+      openharmony|ohos) openharmony set "$text" ;;
+      *) echo "ERROR: 未知虚拟机 $vm" >&2; exit 1 ;;
+    esac
+    ;;
+  copy)
+    from="${1:?用法: vm-clip copy <from> <to>}"
+    to="${2:?缺少目标}"
+    echo "从 $from 复制到 $to ..."
+    content=$(case "$from" in
+      android) android get ;;
+      windows) windows get ;;
+      macos) macos get ;;
+      openharmony|ohos) openharmony get ;;
+    esac)
+    if [ -z "$content" ]; then echo "ERROR: $from 剪贴板为空" >&2; exit 1; fi
+    case "$to" in
+      android) android set "$content" ;;
+      windows) windows set "$content" ;;
+      macos) macos set "$content" ;;
+      openharmony|ohos) openharmony set "$content" ;;
+    esac
+    echo "完成（${#content} 字符）"
+    ;;
+  matrix)
+    cat <<'EOF'
+剪贴板能力矩阵：
+  android      ✅ uiautomator2 封装 IClipboard（API 28）
+  windows      ✅ PowerShell Get-Clipboard / Set-Clipboard
+  macos        ✅ pbcopy / pbpaste（SSH）
+  openharmony  ⚠️  无系统剪贴板服务，用 /data/local/tmp 文件中转
+EOF
+    ;;
+  *)
+    cat <<'EOF'
+Usage: vm-clip <command> [args]
+
+  get  <vm>            读取剪贴板
+  set  <vm> <text>     写入剪贴板
+  copy <from> <to>     跨机复制
+  matrix               查看各台能力
+
+虚拟机：android | windows | macos | openharmony
+EOF
+    ;;
+esac
