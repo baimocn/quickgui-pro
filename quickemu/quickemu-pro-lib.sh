@@ -466,12 +466,22 @@ _qe_pro_dispatch() {
       case "$backend" in
         libvirt)
           local port="${QE_SPICE_PORT:-5900}"
-          local wid
-          wid=$(DISPLAY="${DISPLAY:-:0}" xdotool search --name "spicy|${QE_LIBVIRT_DOMAIN:-$vm_name}" 2>/dev/null | head -n 1 || true)
-          if [ -n "$wid" ]; then
-            DISPLAY="${DISPLAY:-:0}" xdotool windowactivate "$wid" 2>/dev/null || true
+          local title="${QE_LIBVIRT_DOMAIN:-$vm_name}"
+          local wid pid found=""
+          # Wayland 下 xdotool 看不到原生窗口，改用进程判断是否已连上，
+          # 避免每点一次「画面」就多开一个 spicy。
+          # 注意：不能用 pgrep -f 匹配模式串，它会命中执行本函数的 shell 自身命令行。
+          for pid in $(pgrep -x spicy 2>/dev/null); do
+            if tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null | grep -q -- "--title ${title}"; then
+              found="$pid"
+              break
+            fi
+          done
+          if [ -n "$found" ]; then
+            wid=$(DISPLAY="${DISPLAY:-:0}" xdotool search --name "${title}" 2>/dev/null | head -n 1 || true)
+            [ -n "$wid" ] && DISPLAY="${DISPLAY:-:0}" xdotool windowactivate "$wid" 2>/dev/null || true
           else
-            DISPLAY="${DISPLAY:-:0}" nohup spicy -h 127.0.0.1 -p "$port" >/dev/null 2>&1 </dev/null &
+            DISPLAY="${DISPLAY:-:0}" nohup spicy -h 127.0.0.1 -p "$port" --title "$title" >/dev/null 2>&1 </dev/null &
           fi
           ;;
         android)
